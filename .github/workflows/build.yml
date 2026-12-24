@@ -1,0 +1,64 @@
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --name LinkChecker link_checker.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinkChecker-Windows
+          path: dist/LinkChecker.exe
+
+  build-macos:
+    # Apple Silicon runner; deployment target pinned so the app runs on macOS 13 (Ventura) and later
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+      - name: Build app
+        run: pyinstaller --onefile --windowed --name LinkChecker link_checker.py
+      - name: Zip app
+        run: cd dist && zip -r LinkChecker-macOS.zip LinkChecker.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinkChecker-macOS
+          path: dist/LinkChecker-macOS.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/LinkChecker-Windows/LinkChecker.exe
+            artifacts/LinkChecker-macOS/LinkChecker-macOS.zip
+          generate_release_notes: true
