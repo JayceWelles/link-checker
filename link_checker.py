@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 社交媒体链接批量有效性检测工具（Windows / macOS 跨平台单文件版）
-- 仅使用 Python 标准库（tkinter + urllib + threading 等），零第三方依赖
+- 仅使用 Python 标准库（tkinter + http.client + threading 等），零第三方依赖。建议 Python 3.12 或 3.13
 - 支持 TXT/CSV 自动提取链接与粘贴导入，自动去重并保留原始顺序
-- 并发检测、自动跟随重定向、失败重试、状态智能分类（避免误判）
+- 仅直连公网 HTTP(S)，不使用系统代理或登录凭据。并发检测、自动跟随重定向、失败重试、状态智能分类（避免误判）
 - 对有效链接尽力解析页面/内嵌 JSON 中的公开互动数（点赞/评论/转发），绝不编造
 - 增量落盘缓存（JSONL）+ 断点续传，缓存统一写入系统用户可写目录；原生 PyInstaller 包须实机验证
 """
@@ -12,31 +12,34 @@
 from __future__ import annotations
 
 import csv
-import io
 import datetime
+import gc
 import hashlib
-import html
 import http.client
 import http.cookiejar
+import io
+import ipaddress
 import json
 import os
 import platform
 import queue
 import re
+import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
+import unicodedata
 import urllib.parse
 import urllib.request
 import webbrowser
 import zlib
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from dataclasses import asdict, dataclass, replace
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import tkinter as tk
@@ -47,9 +50,13 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 # =============================================================================
 
 APP_NAME = "SocialLinkChecker"
-APP_TITLE = "社媒链接批量有效性检测工具 v1.1"
-APP_VERSION = "1.1.0"
-CACHE_SCHEMA = 2
+APP_TITLE = "社媒链接批量有效性检测工具 v1.1.1"
+APP_VERSION = "1.1.1"
+CACHE_SCHEMA = 3
+MAX_INPUT_BYTES = 32 * 1024 * 1024
+MAX_URL_LENGTH = 8192
+MAX_URLS = 50000
+MAX_CACHE_RECORD = 160 * 1024
 
 # 状态枚举（五类标准结果）
 STATUS_VALID = "有效"
@@ -269,7 +276,6 @@ class CheckResult:
 # =============================================================================
 
 
-
 def get_cache_dir() -> Path:
     """缓存只写入当前用户的持久目录。失败时明确报错，不静默降级。"""
     system = platform.system()
@@ -312,7 +318,7 @@ def open_path_in_file_manager(path: Path) -> None:
         if system == "Windows":
             os.startfile(str(path))  # type: ignore[attr-defined]
         elif system == "Darwin":
-            subprocess.Popen(["open", str(path)])
+            subprocess.Popen(["/usr/bin/open", str(path)])
         else:
             subprocess.Popen(["xdg-open", str(path)])
     except Exception as exc:
@@ -328,85 +334,124 @@ def compute_task_id(urls: Sequence[str]) -> str:
     return hasher.hexdigest()[:16]
 
 
-
 def clean_extracted_url(raw: str) -> str:
-    """分享文案的末尾标点存在歧义；保留 URL 中成对括号。"""
-    url = html.unescape(raw.strip())
-    while url:
-        ch = url[-1]
-        if ch in ".,;:'\"!" or (ch == ")" and url.count(")") > url.count("(")) or (
-            ch == "]" and url.count("]") > url.count("[")
-        ):
-            url = url[:-1]
-        else:
+    """仅清理混合文案的尾部标点。普通查询参数不得用 html.unescape 改写。"""
+    if len(raw) > MAX_URL_LENGTH:
+        return ""
+    url = raw.strip().replace("&amp;", "&")
+    extra_round = url.count(")") - url.count("(")
+    extra_square = url.count("]") - url.count("[")
+    n = len(url)
+    while n:
+        ch = url[n-1]
+        if ch == ")" and extra_round > 0:
+            extra_round -= 1
+        elif ch == "]" and extra_square > 0:
+            extra_square -= 1
+        elif ch not in ".,;:'\"!":
             break
-    return url
+        n -= 1
+    return url[:n]
+
+
+def _ascii_host(host: str) -> str:
+    if "%" in host or not host or len(host) > 254:
+        raise ValueError("主机名无效或包含转义字符")
+    if ":" in host:
+        return str(ipaddress.IPv6Address(host))
+    name = host.encode("idna").decode("ascii").lower().removesuffix(".")
+    if len(name) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s)
+                                  for s in name.split(".")):
+        raise ValueError("无效主机名")
+    return name
 
 
 def parsed_http_url(url: str):
-    """严格验证方案、主机和端口；不接受嵌入式账户密码或控制字符。"""
-    if not isinstance(url, str) or any(ord(c) < 32 or ord(c) == 127 for c in url):
-        raise ValueError("URL 含控制字符")
+    """仅接受无凭据、无歧义主机的 http(s) 链接。网络边界另行检查实际地址。"""
+    if (not isinstance(url, str) or len(url) > MAX_URL_LENGTH or
+            not re.match(r"(?i)^https?://", url) or
+            re.search(r"[\s\x00-\x1f\x7f-\x9f\ud800-\udfff\\]", url)):
+        raise ValueError("URL 无效，超长或含有空白、反斜线、控制字符")
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
-        raise ValueError("仅支持 HTTP/HTTPS URL")
-    if parts.username is not None or parts.password is not None:
-        raise ValueError("不支持 URL 内嵌账号密码")
+    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+        raise ValueError("仅支持不含账户密码的 HTTP/HTTPS URL")
     if parts.port is not None and not 1 <= parts.port <= 65535:
         raise ValueError("无效端口")
-    if any(c.isspace() for c in parts.netloc) or "\\" in parts.netloc:
-        raise ValueError("无效主机")
+    if parts.netloc.endswith(":") or ("[" in parts.netloc and ":" not in parts.hostname):
+        raise ValueError("无效端口或方括号")
+    _ascii_host(parts.hostname)
     return parts
 
 
 def extract_urls_from_text(text: str) -> List[str]:
+    if len(text) > MAX_INPUT_BYTES:
+        raise ValueError("粘贴文本过长，请分批导入")
     seen: Dict[str, None] = {}
     # 整行 URL 支持原始 Unicode 路径；混合分享文案采用 ASCII 边界，
     # 避免把紧随 URL 的中文分享说明误当成路径。
     for line in text.splitlines():
         line = line.strip()
+        # 相邻的多个分享链接可能只用逗号或分号分隔。保留查询中嵌入的 URL。
+        line = re.sub(r"[,;](?=https?://)", " ", line, flags=re.I)
         if re.fullmatch(r"https?://[^\s<>\"，。；、]+", line, flags=re.I) and not re.search(
             r"https?://", line[8:], flags=re.I
         ):
-            candidates = [html.unescape(line)]
+            candidates = [line.replace("&amp;", "&")]
         else:
-            candidates = [clean_extracted_url(m.group(0)) for m in URL_EXTRACT_RE.finditer(line)]
+            candidates = (clean_extracted_url(m.group(0)) for m in URL_EXTRACT_RE.finditer(line))
         for url in candidates:
             try:
-                parsed_http_url(url)
                 sanitize_url_for_request(url)
             except (ValueError, UnicodeError):
                 continue
             seen.setdefault(url, None)
+            if len(seen) > MAX_URLS:
+                raise ValueError("每批最多 50000 个链接，请拆分输入")
     return list(seen)
 
 
 def extract_urls_from_file_text(text: str, is_csv: bool = False) -> List[str]:
     if not is_csv:
         return extract_urls_from_text(text)
+    if len(text) > MAX_INPUT_BYTES:
+        raise ValueError("CSV 过大")
+    # 按前几行的列数一致性选择分隔符。包含分隔符的字段应使用 CSV 引号。
+    sample = text[:8192]
+    def score(delimiter):
+        try:
+            sizes = [len(row) for row in csv.reader(io.StringIO(sample), delimiter=delimiter) if row][:30]
+        except csv.Error:
+            return 0, 0
+        if not sizes or sizes[0] < 2:
+            return 0, 0
+        return sizes.count(sizes[0]), -abs(sizes[0] - 2)
+    delimiter = max((",", ";", "\t"), key=score)
     seen = {}
-    try:
-        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t")
-    except csv.Error:
-        dialect = csv.excel
-    for row in csv.reader(io.StringIO(text, newline=""), dialect):
+    for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
         for cell in row:
             raw = cell.strip()
-            if re.fullmatch(r"https?://[^\s<>\"]+", raw, re.I):
+            if re.fullmatch(r'https?://[^\s<>"]+', raw, re.I) and not re.search("https?://", raw[8:], re.I):
                 try:
-                    parsed_http_url(raw)
                     sanitize_url_for_request(raw)
-                except (ValueError, UnicodeError):
+                except ValueError:
                     continue
                 seen.setdefault(raw, None)
             else:
                 for url in extract_urls_from_text(cell):
                     seen.setdefault(url, None)
+            if len(seen) > MAX_URLS:
+                raise ValueError("每批最多 50000 个链接，请拆分输入")
     return list(seen)
 
 
 def read_text_file_auto_encoding(file_path: str) -> str:
-    raw = Path(file_path).read_bytes()
+    path = Path(file_path)
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError("只支持普通文本或 CSV 文件")
+    with path.open("rb") as f:
+        raw = f.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("文件超过 32 MiB，请拆分后导入")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16")
     # 无 BOM 的 UTF-16 常见于某些表格导出。
@@ -429,7 +474,7 @@ def read_text_file_auto_encoding(file_path: str) -> str:
 def detect_platform(url: str, final_url: str = "") -> str:
     for candidate in (final_url, url):
         try:
-            host = (parsed_http_url(candidate).hostname or "").lower().rstrip(".")
+            host = _ascii_host(parsed_http_url(candidate).hostname)
         except ValueError:
             continue
         for name, domains in PLATFORM_DOMAINS:
@@ -440,12 +485,15 @@ def detect_platform(url: str, final_url: str = "") -> str:
 
 def sanitize_url_for_request(url: str) -> str:
     parts = parsed_http_url(url)
-    host = parts.hostname or ""
-    host = "[" + host + "]" if ":" in host else host.encode("idna").decode("ascii")
+    host = _ascii_host(parts.hostname)
+    host = "[" + host + "]" if ":" in host else host
     netloc = host + (":" + str(parts.port) if parts.port is not None else "")
     path = urllib.parse.quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
     query = urllib.parse.quote(parts.query, safe="=&/:@!$'()*+,;?-._~%")
-    return urllib.parse.urlunsplit((parts.scheme.lower(), netloc, path, query, ""))
+    result = urllib.parse.urlunsplit((parts.scheme.lower(), netloc, path, query, ""))
+    if len(result) > MAX_URL_LENGTH:
+        raise ValueError("转义后的链接超过 8192 字符")
+    return result
 
 
 def build_ssl_context(ignore_ssl: bool = False) -> ssl.SSLContext:
@@ -457,6 +505,8 @@ def build_ssl_context(ignore_ssl: bool = False) -> ssl.SSLContext:
         return ctx
 
     ctx = ssl.create_default_context()
+    if ssl.HAS_ALPN:
+        ctx.set_alpn_protocols(["http/1.1"])
     # macOS 某些 Python/PyInstaller 打包环境默认 CA 路径为空，尝试补充系统常见路径
     if platform.system() == "Darwin":
         verify_paths = ssl.get_default_verify_paths()
@@ -479,7 +529,6 @@ def build_ssl_context(ignore_ssl: bool = False) -> ssl.SSLContext:
 # =============================================================================
 # 增量缓存管理器（JSONL 实时追加 + 断点续传）
 # =============================================================================
-
 
 
 class CacheManager:
@@ -544,24 +593,50 @@ class CacheManager:
                 return None
             if compute_task_id(urls) != task_id:
                 return None
+            if len(urls) > MAX_URLS:
+                return None
             for url in urls:
-                parsed_http_url(url)
-            return task_id, str(meta.get("source_name", "上次任务")), urls
+                sanitize_url_for_request(url)
+            # 旧版本仅恢复 URL 列表。结果文件名含版本号。
+            return task_id, _compact_text(str(meta.get("source_name", "上次任务")))[:200], urls
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return None
 
-    def load_cached_results(self, task_id: str) -> Dict[str, CheckResult]:
+    def load_cached_results(self, task_id: str, urls: Optional[Sequence[str]] = None) -> Dict[str, CheckResult]:
         cached: Dict[str, CheckResult] = {}
         try:
             with self.results_file(task_id).open("rb") as f:
-                for line in f:
+                while True:
+                    line = f.readline(MAX_CACHE_RECORD + 1)
+                    if not line:
+                        break
+                    if len(line) > MAX_CACHE_RECORD:
+                        while line and not line.endswith(b"\n"):
+                            line = f.readline(MAX_CACHE_RECORD)
+                        continue
                     try:
-                        res = CheckResult.from_dict(json.loads(line.decode("utf-8")))
+                        record = json.loads(line.decode("utf-8"))
+                        if not isinstance(record, dict) or type(record.get("index")) is not int:
+                            continue
+                        if not all(isinstance(record.get(k), str) for k in
+                                   ("original_url", "status", "title", "final_url", "note", "platform",
+                                    "checked_at", "http_status", "likes", "comments", "shares")):
+                            continue
+                        res = CheckResult.from_dict(record)
+                        if urls is not None and (not 1 <= res.index <= len(urls) or
+                                                 urls[res.index - 1] != res.original_url):
+                            continue
+                        if res.http_status and not re.fullmatch(r"[1-5][0-9]{2}", res.http_status):
+                            continue
+                        res.checked_at = _compact_text(res.checked_at)[:48]
+                        res.platform = detect_platform(res.original_url, res.final_url)
                         res.title, res.note = _compact_text(res.title)[:120], _compact_text(res.note)[:1000]
-                        parsed_http_url(res.original_url)
+                        sanitize_url_for_request(res.original_url)
                         if res.final_url:
-                            parsed_http_url(res.final_url)
+                            sanitize_url_for_request(res.final_url)
                         if res.status not in ALL_STATUSES or res.index < 1 or not (0 <= res.elapsed < float("inf")):
+                            continue
+                        if res.status == STATUS_VALID and res.http_status not in ("", "200"):
                             continue
                         if res.status != STATUS_VALID:
                             res.likes = res.comments = res.shares = ""
@@ -570,6 +645,8 @@ class CacheManager:
                                 normalize_count_value(v) for v in (res.likes, res.comments, res.shares)
                             )
                         cached[res.original_url] = res
+                        if len(cached) > MAX_URLS:
+                            raise OSError("缓存超出任务大小限制")
                     except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
                         continue
         except FileNotFoundError:
@@ -580,16 +657,30 @@ class CacheManager:
         if result.status not in ALL_STATUSES:
             return
         line = (json.dumps(result.to_dict(), ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
-        with self._lock, self.results_file(task_id).open("a+b") as f:
-            # 断电留下无换行尾行时，先隔离尾行，防止下一条记录被拼接损坏。
+        if len(line) > MAX_CACHE_RECORD:
+            raise OSError("缓存记录过大")
+        with self._lock, self.results_file(task_id).open("a+b", buffering=0) as f:
             f.seek(0, os.SEEK_END)
-            if f.tell():
+            size = f.tell()
+            sep = b""
+            if size:
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
-                    f.write(b"\n")
-            f.write(line)
-            f.flush()
-            os.fsync(f.fileno())
+                    sep = b"\n"
+            # 即使写入已完成，fsync 失败时也不能在下次启动悄悄拾取失败记录。
+            try:
+                if f.write(sep + line) != len(sep) + len(line):
+                    raise OSError("缓存写入不完整")
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError:
+                try:
+                    f.truncate(size)
+                    f.flush()
+                    os.fsync(f.fileno())
+                except OSError as rollback_error:
+                    raise OSError("缓存保存失败，回滚未确认。请检查磁盘并复核该记录") from rollback_error
+                raise
 
     def replace_results(self, task_id: str, results: Sequence[CheckResult]) -> None:
         lines = [json.dumps(r.to_dict(), ensure_ascii=True, allow_nan=False) for r in results
@@ -601,22 +692,42 @@ class CacheManager:
         with self._lock:
             self.results_file(task_id).unlink(missing_ok=True)
 
+    def activate_session(self, task_id, source_name, urls, replacements=None):
+        """先保存可恢复的 URL 清单；覆盖结果失败时回退上次任务指针。"""
+        if replacements is None:
+            self.save_session_meta(task_id, source_name, urls)
+            return
+        previous = None
+        try:
+            previous = self.last_session_file.read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeError):
+            pass
+        self.save_session_meta(task_id, source_name, urls)
+        try:
+            self.replace_results(task_id, replacements)
+        except Exception:
+            if previous is None:
+                self.last_session_file.unlink(missing_ok=True)
+            else:
+                atomic_write_text(self.last_session_file, previous)
+            raise
+
+
+def assemble_results(urls, cached, inherited):
+    """追加时，当前任务的未检测行也必须覆盖同名旧记录。"""
+    rows = []
+    for i, url in enumerate(urls, 1):
+        saved = inherited.get(url, cached.get(url))
+        if saved is not None and saved.status in ALL_STATUSES and saved.original_url == url:
+            rows.append(replace(saved, index=i))
+        else:
+            rows.append(CheckResult(i, url, platform=detect_platform(url)))
+    return rows
+
 
 # =============================================================================
 # HTTP 请求与重定向处理（支持 308 与中文重定向地址）
 # =============================================================================
-
-
-
-class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """重定向由 fetch_url_once 显式处理；避免 urllib 无上限读取跳转响应体。"""
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-    def http_error_302(self, req, fp, code, msg, headers):
-        return None
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def decompress_response_bytes(raw: bytes, content_encoding: str) -> bytes:
@@ -653,7 +764,11 @@ def decode_html_bytes(raw: bytes, content_type: str = "") -> str:
         match = re.search(r"""<meta[^>]+charset\s*=\s*["']?([\w-]+)""",
                           raw[:4096].decode("ascii", errors="ignore"), re.I)
     candidates = ([match.group(1)] if match else []) + ["utf-8", "gb18030"]
+    allowed = {"utf-8", "utf8", "gb2312", "gbk", "gb18030", "big5", "big5hkscs", "ascii",
+               "iso-8859-1", "latin-1", "windows-1252", "shift-jis", "euc-jp", "euc-kr"}
     for enc in dict.fromkeys(candidates):
+        if enc.lower().replace("_", "-") not in allowed:
+            continue
         try:
             return raw.decode(enc)
         except (LookupError, UnicodeError):
@@ -679,82 +794,261 @@ def _read_limited(resp, deadline: float, stop_event: Optional[threading.Event]) 
     return bytes(chunks)
 
 
+# 每次直接连接已验证的数值地址，HTTP Host 与 TLS SNI 仍使用原域名。
+# 不交给代理二次解析，不让 urllib 自动派发到 file、ftp 或 data 处理器。
+# 网络线程只负责单次请求，不能接触 GUI、结果队列或缓存。
+_NETWORK_SLOTS = threading.BoundedSemaphore(100)
+_IPV6_UNSAFE = tuple(ipaddress.ip_network(cidr) for cidr in
+                     ("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"))
+_IPV6_GLOBAL = ipaddress.ip_network("2000::/3")
+
+
+def _public_ip(ip) -> bool:
+    if not ip.is_global or ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_link_local:
+        return False
+    if ip.version == 6:
+        return ip in _IPV6_GLOBAL and not any(ip in net for net in _IPV6_UNSAFE)
+    return (not ip.is_reserved and not ip.is_private and
+            not str(ip).startswith(("192.0.0.", "192.88.99.")))
+
+
+def _public_addresses(host: str, port: int):
+    """拒绝非公网及混合解析结果。返回值直接用于 socket.connect，不再按域名解析。"""
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".home.arpa", ".onion")):
+        raise ValueError("不访问本机或内部域名")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host or re.fullmatch(r"(?i)(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*", host):
+            raise ValueError("不接受单标签或非标准数字主机名")
+        # 绝对 DNS 名避免系统自动补充局域网搜索后缀。
+        answers = socket.getaddrinfo(host + ".", port, socket.AF_UNSPEC, socket.SOCK_STREAM,
+                                     socket.IPPROTO_TCP)
+    else:
+        family = socket.AF_INET if literal.version == 4 else socket.AF_INET6
+        answers = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(literal), port))]
+    vetted = []
+    for family, _, _, _, address in answers:
+        ip = ipaddress.ip_address(address[0])
+        if (not _public_ip(ip) or "%" in address[0] or (len(address) >= 4 and address[3])
+                or family != (socket.AF_INET if ip.version == 4 else socket.AF_INET6)):
+            raise ValueError("已阻止本机、内网或非公网目标")
+        item = family, (str(ip), port)
+        if item not in vetted:
+            vetted.append(item)
+    if not vetted:
+        raise OSError("未找到可用的网络地址")
+    return vetted
+
+
+class _NetworkBudget:
+    """外层按墙钟时间等待，取消时中断正在进行的 socket 读写。DNS 迟到后不得连接。"""
+
+    def __init__(self, deadline, stop):
+        self.deadline = deadline
+        self.stop = stop
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.sock = None
+        self.current = ""
+
+    def remaining(self):
+        if self.stop is not None and self.stop.is_set():
+            raise InterruptedError("已停止")
+        left = self.deadline - time.monotonic()
+        if left <= 0 or self.cancelled.is_set():
+            raise TimeoutError("超过请求时间预算")
+        return left
+
+    def watch(self, sock):
+        with self.lock:
+            self.sock = sock
+            if sock is not None:
+                sock.settimeout(self.remaining())
+
+    def abort(self):
+        self.cancelled.set()
+        with self.lock:
+            if self.sock is not None:
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except (OSError, ValueError):
+                    pass
+
+
+def _connect_direct(parts, ctx, budget):
+    host = parts.hostname
+    tls = parts.scheme == "https"
+    port = parts.port or (443 if tls else 80)
+    addresses = _public_addresses(host, port)
+    last = None
+    for i, (family, address) in enumerate(addresses[:8]):
+        budget.remaining()
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            budget.watch(sock)
+            if i + 1 < len(addresses):
+                sock.settimeout(min(3.0, budget.remaining()))
+            sock.connect(address)
+            if tls:
+                sock = ctx.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
+                budget.watch(sock)
+                sock.do_handshake()
+            sock.settimeout(budget.remaining())
+            conn = http.client.HTTPConnection(host, port, timeout=budget.remaining())
+            conn.sock = sock
+            # 已绑定的连接失败时严禁 HTTPConnection 再按域名重连。
+            conn.auto_open = False
+            return conn
+        except (ssl.SSLError, InterruptedError):
+            sock.close()
+            raise
+        except OSError as exc:
+            sock.close()
+            last = exc
+        except BaseException:
+            sock.close()
+            raise
+    raise last or OSError("无法建立连接")
+
+
+def _fetch_chain(url, ctx, budget):
+    current = sanitize_url_for_request(url)
+    cookies = {}
+    visited = set()
+    chain_id = None
+    for hop in range(MAX_REDIRECTS + 1):
+        budget.current = current
+        budget.remaining()
+        if current in visited:
+            raise ValueError("重定向循环")
+        visited.add(current)
+        parts = parsed_http_url(current)
+        platform_name = detect_platform(current)
+        identity = content_identity(current, platform_name)
+        if identity:
+            if chain_id and chain_id != (platform_name, identity):
+                raise ValueError("重定向链中出现不同的作品 ID")
+            chain_id = (platform_name, identity)
+        conn = _connect_direct(parts, ctx, budget)
+        try:
+            headers = dict(DEFAULT_HEADERS)
+            headers["Host"] = parts.netloc
+            origin = (parts.scheme, parts.netloc)
+            # Request 只提供 CookieJar 所需的元数据，网络请求始终使用已校验的直连 socket。
+            request_info = urllib.request.Request(current)
+            jar = cookies.setdefault(origin, http.cookiejar.CookieJar())
+            jar.add_cookie_header(request_info)
+            cookie = request_info.get_header("Cookie", "")
+            if cookie and len(cookie) <= 8192:
+                headers["Cookie"] = cookie
+            path = parts.path or "/"
+            if parts.query:
+                path += "?" + parts.query
+            budget.remaining()
+            conn.request("GET", path, headers=headers)
+            with conn.getresponse() as resp:
+                budget.remaining()
+                status = resp.status
+                ctype = resp.headers.get("Content-Type", "")[:512]
+                if status in (301, 302, 303, 307, 308):
+                    locations = resp.headers.get_all("Location", [])
+                    if len(locations) != 1 or not locations[0] or hop == MAX_REDIRECTS:
+                        return status, current, ctype, "", "MANUAL: 跳转地址缺失、冲突或次数过多"
+                    location = locations[0]
+                    try:
+                        location = location.encode("latin-1").decode("utf-8")
+                    except UnicodeError:
+                        pass
+                    if (len(location) > MAX_URL_LENGTH or re.search(r"[\x00-\x1f\x7f\\]", location)
+                            or location != location.strip() or location.startswith("///")):
+                        raise ValueError("无效跳转地址")
+                    target = sanitize_url_for_request(urllib.parse.urljoin(current, location))
+                    if parts.scheme == "https" and target.startswith("http:"):
+                        raise ValueError("HTTPS 降级跳转")
+                    if sum(len(c) for c in resp.headers.get_all("Set-Cookie", [])) <= 16384:
+                        jar.extract_cookies(resp, request_info)
+                    current = target
+                    continue
+                if status in (401, 403, 429, 451, 408) or status >= 500:
+                    return status, current, ctype, "", None
+                if status not in (200, 404, 410):
+                    return status, current, ctype, "", None
+                for key in ("Content-Length", "Content-Encoding", "Transfer-Encoding", "Content-Type"):
+                    if len(resp.headers.get_all(key, [])) > 1:
+                        raise ValueError("响应包含重复字段：" + key)
+                length = resp.headers.get("Content-Length")
+                if length is not None and (not re.fullmatch(r"[0-9]{1,12}", length) or
+                                           int(length) > MAX_BODY_BYTES):
+                    raise ValueError("响应长度无效或超过上限")
+                transfer = resp.headers.get("Transfer-Encoding")
+                if transfer is not None and (transfer.lower() != "chunked" or length is not None):
+                    raise ValueError("响应分帧异常")
+                if resp.headers.get("Content-Range"):
+                    raise ValueError("非完整响应")
+                if not _supported_mime(ctype):
+                    return status, current, ctype, "", "MANUAL: 非网页响应，无法确认作品"
+                raw = _read_limited(resp, budget.deadline, budget.stop)
+                raw = decompress_response_bytes(raw, resp.headers.get("Content-Encoding", ""))
+                budget.remaining()
+                return status, current, ctype, decode_html_bytes(raw, ctype), None
+        finally:
+            budget.watch(None)
+            conn.close()
+    raise ValueError("超过跳转次数")
+
+
+def _supported_mime(ctype):
+    mime = ctype.split(";", 1)[0].strip().lower()
+    return mime in ("", "text/html", "application/xhtml+xml", "application/json", "text/json",
+                    "text/plain") or (mime.startswith("application/") and mime.endswith("+json"))
+
+
 def fetch_url_once(url: str, timeout: float, ssl_context: ssl.SSLContext,
                    stop_event: Optional[threading.Event] = None
                    ) -> Tuple[Optional[int], str, str, str, Optional[str]]:
-    """单次 GET；超时是尽力而为的网络预算，DNS/系统调用不能由线程强制取消。"""
-    current = url
-    deadline = time.monotonic() + timeout
-    ctype = ""
-    status = None
+    """每次尝试有一个共同的墙钟截止时间，包括 DNS、连接、TLS、跳转、响应头和正文。"""
+    budget = _NetworkBudget(time.monotonic() + timeout, stop_event)
+    done = threading.Event()
+    reply = []
+
+    def run():
+        try:
+            reply.append(_fetch_chain(url, ssl_context, budget))
+        except InterruptedError:
+            reply.append((None, budget.current, "", "", "STOPPED"))
+        except ssl.SSLCertVerificationError as exc:
+            reply.append((None, budget.current, "", "",
+                          "MANUAL: TLS 证书校验失败，请检查证书信任链和系统时间：" + str(exc)[:300]))
+        except (OSError, http.client.HTTPException) as exc:
+            reply.append((None, budget.current, "", "", "网络异常: " + str(exc)[:500]))
+        except Exception as exc:
+            reply.append((None, budget.current, "", "", "MANUAL: " + str(exc)[:500]))
+        finally:
+            _NETWORK_SLOTS.release()
+            done.set()
+
     try:
-        current = sanitize_url_for_request(url)
-        opener = urllib.request.build_opener(
-            SafeRedirectHandler(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
-            urllib.request.HTTPSHandler(context=ssl_context),
-        )
-        visited = set()
-        for hop in range(MAX_REDIRECTS + 1):
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError("已停止")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("请求超过时间预算")
-            if current in visited:
-                return None, current, "", "", "MANUAL: 重定向循环"
-            visited.add(current)
-            status = None
-            req = urllib.request.Request(current, headers=dict(DEFAULT_HEADERS), method="GET")
-            try:
-                resp = opener.open(req, timeout=remaining)
-            except urllib.error.HTTPError as exc:
-                resp = exc
-            with resp:
-                status = resp.getcode()
-                current = resp.geturl() or current
-                ctype = resp.headers.get("Content-Type", "")
-                if status in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("Location") or resp.headers.get("URI")
-                    if not location or hop == MAX_REDIRECTS:
-                        return status, current, ctype, "", "MANUAL: 缺失跳转地址或超过跳转次数"
-                    try:
-                        # HTTP 头使用 Latin-1 映射原始字节，恢复可能的 UTF-8 Location。
-                        try:
-                            location = location.encode("latin-1").decode("utf-8")
-                        except UnicodeError:
-                            pass
-                        target = sanitize_url_for_request(urllib.parse.urljoin(current, location))
-                    except (ValueError, UnicodeError):
-                        return status, current, ctype, "", "MANUAL: 非法或非 HTTP 跳转地址"
-                    if current.startswith("https:") and target.startswith("http:"):
-                        return status, current, ctype, "", "MANUAL: HTTPS 降级跳转"
-                    current = target
-                    continue
-                # 不依赖错误页正文来覆盖明确 HTTP 状态。
-                if status in (401, 403, 404, 410, 429, 451) or status >= 500:
-                    return status, current, ctype, "", None
-                mime = ctype.split(";", 1)[0].strip().lower()
-                if mime and not ("html" in mime or "json" in mime or mime.startswith("text/")):
-                    sample = resp.read1(1)
-                    return status, current, ctype, "", None if sample else "MANUAL: 空资源响应"
-                raw = _read_limited(resp, deadline, stop_event)
-                raw = decompress_response_bytes(raw, resp.headers.get("Content-Encoding", ""))
-                return status, current, ctype, decode_html_bytes(raw, ctype), None
-        return status, current, ctype, "", "MANUAL: 超过重定向次数"
-    except InterruptedError:
-        return None, current, ctype, "", "STOPPED"
-    except (ValueError, UnicodeError) as e:
-        return status, current, ctype, "", f"MANUAL: {e}"
-    except urllib.error.URLError as e:
-        return None, current, "", "", f"网络连接失败: {e.reason}"
-    except (TimeoutError, http.client.HTTPException, OSError) as e:
-        return None, current, "", "", f"网络异常: {e}"
+        while not _NETWORK_SLOTS.acquire(timeout=min(0.05, budget.remaining())):
+            pass
+        try:
+            threading.Thread(target=run, name="PublicHTTP", daemon=True).start()
+        except BaseException:
+            _NETWORK_SLOTS.release()
+            raise
+        while not done.wait(min(0.05, budget.remaining())):
+            pass
+        if reply:
+            return reply[0]
+        return None, budget.current, "", "", "MANUAL: 网络线程异常终止"
+    except (InterruptedError, TimeoutError) as exc:
+        budget.abort()
+        return None, budget.current, "", "", "STOPPED" if isinstance(exc, InterruptedError) else str(exc)
 
 
 # =============================================================================
 # HTML / 内嵌 JSON 解析与互动数据提取
 # =============================================================================
-
 
 
 class PageParser(HTMLParser):
@@ -772,16 +1066,28 @@ class PageParser(HTMLParser):
         self.current_script = None
         self.stack = []
         self.canonical = ""
+        self.identities = set()
+        self.has_password = False
+        self.ignored_script = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "meta":
+        inactive = any(h or t in ("template", "noscript", "svg", "style", "textarea", "iframe")
+                       for t, h in self.stack)
+        if tag == "input" and not inactive and (attrs.get("type") or "").lower() == "password":
+            self.has_password = True
+        if tag == "meta" and not inactive:
             key = (attrs.get("property") or attrs.get("name") or "").lower()
             if key and attrs.get("content"):
                 self.meta.setdefault(key, attrs["content"])
-        if tag == "link" and "canonical" in (attrs.get("rel") or "").lower().split():
+                if key == "og:url":
+                    self.identities.add(attrs["content"])
+        if tag == "link" and not inactive and "canonical" in (attrs.get("rel") or "").lower().split():
             self.canonical = attrs.get("href") or ""
+            if self.canonical:
+                self.identities.add(self.canonical)
         if tag == "script":
+            self.ignored_script = inactive or "hidden" in attrs or "src" in attrs
             self.current_script = (attrs, [])
         if tag not in self.VOID:
             if len(self.stack) >= 256:
@@ -798,7 +1104,10 @@ class PageParser(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "script" and self.current_script is not None:
             attrs, chunks = self.current_script
-            self.scripts.append((attrs, "".join(chunks)))
+            if not self.ignored_script and chunks:
+                if len(self.scripts) >= 512:
+                    raise ValueError("脚本过多")
+                self.scripts.append((attrs, "".join(chunks)))
             self.current_script = None
         for i in range(len(self.stack) - 1, -1, -1):
             if self.stack[i][0] == tag:
@@ -815,6 +1124,8 @@ class PageParser(HTMLParser):
 
 
 def parse_page(html_text: str) -> PageParser:
+    if len(html_text) > MAX_BODY_BYTES or html_text.count("<") > 60000:
+        raise ValueError("HTML 过大或标签过多")
     parser = PageParser()
     parser.feed(html_text)
     parser.close()
@@ -874,20 +1185,51 @@ def extract_balanced_json_slice(text: str, start_idx: int) -> Optional[str]:
     return None
 
 
+class _JSONConflict(ValueError):
+    pass
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise _JSONConflict("JSON 对象存在重复字段")
+        result[key] = value
+    return result
+
 
 def safe_load_embedded_json(raw: str) -> Optional[Any]:
     if not raw:
         return None
+    if (len(raw) > MAX_BODY_BYTES or raw.count("{") + raw.count("[") > 30000
+            or raw.count(",") > 120000):
+        raise ValueError("JSON 数据量过大")
     try:
-        return json.loads(raw)
+        return json.loads(raw, object_pairs_hook=_unique_object)
+    except _JSONConflict:
+        raise
     except (ValueError, RecursionError):
-        # 只替换字符串之外的 JS undefined，绝不执行页面 JS。
-        fixed = re.sub(r'"(?:\\.|[^"\\])*"|\bundefined\b',
-                       lambda m: "null" if m.group(0) == "undefined" else m.group(0), raw)
-        try:
-            return json.loads(fixed)
-        except (ValueError, RecursionError):
+        if "undefined" not in raw:
             return None
+    # 单次扫描，跳过字符串和转义符。只替换字符串外的 JS undefined。
+    inside = False
+    start = 0
+    chunks = []
+    for token in re.finditer(r'\\.|"|\bundefined\b', raw):
+        if token[0] == '"':
+            inside = not inside
+        elif not inside and token[0] == "undefined":
+            chunks.extend((raw[start:token.start()], "null"))
+            start = token.end()
+    if not chunks or inside:
+        return None
+    chunks.append(raw[start:])
+    try:
+        return json.loads("".join(chunks), object_pairs_hook=_unique_object)
+    except _JSONConflict:
+        raise
+    except (ValueError, RecursionError):
+        return None
 
 
 def extract_embedded_json_objects(html_text: str, page: Optional[PageParser] = None) -> List[Any]:
@@ -898,25 +1240,26 @@ def extract_embedded_json_objects(html_text: str, page: Optional[PageParser] = N
             results.append(obj)
     page = page or parse_page(html_text)
     var_pattern = re.compile(
-        r"(?:^|[;\n])\s*(?:window\.(?:__INITIAL_STATE__|_ROUTER_DATA|__APOLLO_STATE__|\$render_data)|var\s+\$render_data)\s*=\s*"
+        r"(?:^|[;\n])[ \t\r]*(?:window\.(?:__INITIAL_STATE__|_ROUTER_DATA|__APOLLO_STATE__|\$render_data)|var\s+\$render_data)\s*=\s*"
     )
     assignments = 0
     for attrs, body in page.scripts:
-        if len(results) >= 32:
-            break
         body = body.strip()
         sid = (attrs.get("id") or "").lower()
         typ = (attrs.get("type") or "").lower()
         if sid in ("render_data", "__universal_data_for_rehydration__", "js-initialdata",
                    "__next_data__") or typ in ("application/ld+json", "application/json"):
-            if body.lower().startswith(("%7b", "%5b")):
-                body = urllib.parse.unquote(body)
+            if len(results) >= 32:
+                raise ValueError("JSON 对象过多")
+            if body[:3].lower() in ("%7b", "%5b"):
+                body = urllib.parse.unquote(body, errors="strict")
             obj = safe_load_embedded_json(body)
             if obj is not None:
                 results.append(obj)
+                continue
         for m in var_pattern.finditer(body):
             if len(results) >= 32 or assignments >= 24:
-                break
+                raise ValueError("JSON 赋值过多")
             assignments += 1
             raw_slice = extract_balanced_json_slice(body, m.end())
             if raw_slice:
@@ -933,9 +1276,11 @@ def normalize_count_value(val: Any) -> str:
     if isinstance(val, int):
         return str(val) if 0 <= val < 10**30 else ""
     if isinstance(val, float):
-        return str(int(val)) if 0 <= val < 10**30 and val.is_integer() else ""
+        return str(int(val)) if 0 <= val < 2**53 and val.is_integer() else ""
     if isinstance(val, str):
         val = val.strip()
+        if len(val) > 64:
+            return ""
         if "," in val:
             if not re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?[万亿wWkKmM]?\+?", val):
                 return ""
@@ -946,162 +1291,291 @@ def normalize_count_value(val: Any) -> str:
 
 
 def content_identity(url: str, platform_name: str) -> str:
-    """识别已知作品 URL；不能识别的路由不猜测 ID。"""
+    """只认完整路由，避免从搜索路径、评论子页或嵌入的链接提取 ID。"""
     try:
         p = parsed_http_url(url)
     except ValueError:
         return ""
+    if re.search(r"(?i)%2f|%5c", p.path):
+        return ""
     path = urllib.parse.unquote(p.path)
     patterns = {
-        "抖音": (r"/(?:share/)?(?:video|note)/([0-9]+)(?:/|$)",),
-        "小红书": (r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})(?:/|$)",),
-        "今日头条": (r"/(?:article|item|group)/([0-9]+)(?:/|$)", r"/i([0-9]+)(?:/|$)"),
-        "微博": (r"/(?:detail|status)/([A-Za-z0-9]+)(?:/|$)", r"/[0-9]+/([A-Za-z0-9]+)(?:/|$)"),
-        "哔哩哔哩": (r"/video/(BV[A-Za-z0-9]+|av[0-9]+)(?:/|$)",),
-        "快手": (r"/(?:short-video|photo)/([A-Za-z0-9_-]+)(?:/|$)",),
+        "抖音": (r"/(?:share/)?(?:video|note)/([0-9]+)",),
+        "小红书": (r"/(?:explore|discovery/item|user/profile/[0-9a-fA-F]{24})/([0-9a-fA-F]{24})",),
+        "今日头条": (r"/(?:article|item|group)/([0-9]+)", r"/i([0-9]+)", r"/w/a([0-9]+)"),
+        "微博": (r"/(?:detail|status)/([A-Za-z0-9]+)", r"/[0-9]+/([A-Za-z0-9]+)"),
+        "哔哩哔哩": (r"/video/(BV[A-Za-z0-9]+|av[0-9]+)",),
+        "快手": (r"/(?:short-video|photo)/([A-Za-z0-9_-]+)",),
     }
+    match_id = ""
     for pattern in patterns.get(platform_name, ()):
-        m = re.search(pattern, path)
-        if m:
-            return m.group(1).lower() if platform_name == "小红书" else m.group(1)
-    if platform_name == "抖音" and path.strip("/") in ("", "discover", "recommend", "search"):
-        for key in ("modal_id", "aweme_id"):
-            val = urllib.parse.parse_qs(p.query).get(key, [""])[0]
-            if val.isdigit():
-                return val
+        match = re.fullmatch(pattern + r"/?", path)
+        if match:
+            match_id = match.group(1)
+            break
+    if platform_name == "抖音":
+        if not match_id and path.strip("/") not in ("", "discover", "recommend", "search"):
+            return ""
+        try:
+            query = urllib.parse.parse_qs(p.query, keep_blank_values=True, max_num_fields=256)
+        except ValueError:
+            return ""
+        ids = set(query.get("modal_id", []) + query.get("aweme_id", []))
+        if match_id:
+            ids.add(match_id)
+        if len(ids) != 1:
+            return ""
+        match_id = ids.pop()
+        if not re.fullmatch(r"[0-9]+", match_id):
+            return ""
+    if not match_id or len(match_id) > 64:
+        return ""
+    return match_id.lower() if platform_name == "小红书" else match_id
+
+
+def _short_link(p):
+    host = _ascii_host(p.hostname)
+    if host in ("v.douyin.com", "xhslink.com", "www.xhslink.com", "t.cn", "b23.tv",
+                "v.kuaishou.com", "toutiao.com", "www.toutiao.com", "m.toutiao.com"):
+        if host in ("toutiao.com", "www.toutiao.com", "m.toutiao.com"):
+            return bool(re.fullmatch(r"/(?:is/|a/)?[A-Za-z0-9_-]{4,64}/?", p.path)) and (
+                p.path.startswith(("/is/", "/a/")) or host == "toutiao.com")
+        return bool(re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_-]+/?", p.path))
+    return False
+
+
+_ID_FIELDS = {
+    "抖音": ("aweme_id", "awemeId"),
+    "小红书": ("noteId", "note_id"),
+    "今日头条": ("group_id", "groupId", "item_id", "itemId", "article_id", "articleId"),
+    "微博": ("idstr", "mid", "mblogid", "mblog_id", "id"),
+    "哔哩哔哩": ("bvid", "aid"),
+    "快手": ("photoId", "photo_id"),
+}
+_GENERIC_PARENTS = {
+    "抖音": {"awemedetail", "itemstruct", "awemeinfo"},
+    "小红书": {"note", "notedetail"},
+    "今日头条": {"articleinfo", "articledetail"},
+    "微博": {"status", "mblog"},
+    "哔哩哔哩": {"videodata"},
+    "快手": {"photo", "photodetail"},
+}
+_STAT_FIELDS = {
+    "抖音": (("digg_count", "diggCount", "like_count", "likeCount"),
+           ("comment_count", "commentCount"), ("share_count", "shareCount")),
+    "今日头条": (("digg_count", "diggCount", "like_count", "likeCount"),
+              ("comment_count", "commentCount", "comments_count"),
+              ("share_count", "shareCount", "forward_count", "forwardCount")),
+    "小红书": (("likedCount", "liked_count", "likeCount", "like_count"),
+            ("commentCount", "comment_count"), ("shareCount", "share_count")),
+    "微博": (("attitudes_count",), ("comments_count",), ("reposts_count",)),
+    "哔哩哔哩": (("like",), ("reply",), ("share",)),
+    "快手": (("likeCount", "realLikeCount"), ("commentCount",), ("shareCount",)),
+}
+_METRICS = ("likes", "comments", "shares")
+_LD_TYPES = ("Article", "NewsArticle", "SocialMediaPosting", "VideoObject", "BlogPosting")
+_NOISE_KEYS = ("recommend", "related", "comment", "replies", "replylist", "suggest", "feed",
+               "similar", "trending", "hotlist", "searchresult", "retweeted", "playlist",
+               "otherpost", "morelike", "sidebar", "userprofile", "historylist", "guessyoulike")
+_SKIP_KEYS = {"rec", "recs", "user", "author", "users", "userinfo", "profile", "profiles",
+              "itemlist", "awemelist", "notelist", "postlist", "videolist", "articles",
+              "statuses", "timeline", "ads", "adlist", "cards", "list", "previews", "preview",
+              "statistics", "stats", "stat", "interactinfo", "interactionstatistic"}
+
+
+def _id_set(node, platform_name, parent, target_id, is_ld=False, stat=False):
+    fields = list(_ID_FIELDS.get(platform_name, ()))
+    if (stat or parent in _GENERIC_PARENTS.get(platform_name, ())
+            or any(field in node for field in fields)):
+        # 若已有专用标识，通用 ID 也不能与其冲突。孤立的 id 仍不能证明作品身份。
+        fields.append("id")
+    ids = set()
+    for name in fields:
+        value = node.get(name)
+        if type(value) not in (str, int) or value == "":
+            continue
+        identifier = str(value)
+        # 微博同时包含数字 mid 与区分大小写的短码，B 站同时包含 aid 及 bvid。
+        if platform_name == "微博":
+            if name in ("mblogid", "mblog_id"):
+                if target_id.isdigit() and not identifier.isdigit():
+                    continue
+            elif not target_id.isdigit() and identifier.isdigit():
+                continue
+        if platform_name == "哔哩哔哩":
+            if name == "aid":
+                if not target_id.startswith("av"):
+                    continue
+                identifier = "av" + identifier
+            if name == "bvid" and target_id.startswith("av"):
+                continue
+        if platform_name == "小红书":
+            identifier = identifier.lower()
+        ids.add(identifier)
+    if is_ld:
+        for key in ("url", "@id", "mainEntityOfPage"):
+            val = node.get(key)
+            if isinstance(val, dict):
+                val = val.get("@id") or val.get("url")
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                platform_key = detect_platform(val)
+                identity = content_identity(val, platform_key)
+                if identity:
+                    ids.add(identity if platform_key == platform_name else "!")
+    return ids
+
+
+def _notice(node):
+    state = node.get("status")
+    if isinstance(state, str) and state.lower() in (
+            "deleted", "removed", "private", "forbidden", "blocked", "unavailable", "not_found"):
+        return state
+    for error in (node, node.get("filter_detail"), state):
+        if not isinstance(error, dict):
+            continue
+        for key in ("notice", "detail_msg", "errorMsg", "error_msg", "status_msg", "statusMsg"):
+            val = error.get(key)
+            if isinstance(val, str) and val.strip().lower() not in ("", "ok", "success", "成功"):
+                return val.strip()[:150]
+        for key in ("is_deleted", "isDeleted", "deleted", "is_delete", "isDelete", "is_private",
+                    "isPrivate", "is_blocked", "isBlocked", "is_forbidden", "isForbidden"):
+            if error.get(key) in (1, "1", "true", "True"):
+                return key
+        for key in ("status_code", "statusCode", "error_code", "errorCode", "private_status"):
+            if error.get(key) not in (None, False, "0", ""):
+                return key
+        if error.get("is_available") in (0, "0", "false") or error.get("isAvailable") in (0, "0", "false"):
+            return "不可用"
     return ""
+
+
+def _collect_counts(node, platform_name, target_id, values, is_ld):
+    sources = [node] if platform_name != "哔哩哔哩" else []
+    for key in ("statistics", "stats", "stat", "interactInfo", "interact_info"):
+        child = node.get(key)
+        if isinstance(child, dict):
+            if platform_name == "微博" and not target_id.isdigit():
+                numbers = {str(node[key]) for key in ("id", "idstr", "mid") if key in node}
+                if any(str(child.get(key)).isdigit() and str(child[key]) not in numbers
+                       for key in ("id", "idstr", "mid")):
+                    continue
+            owners = _id_set(child, platform_name, "", target_id, stat=True)
+            if owners and owners != {target_id}:
+                continue
+            sources.append(child)
+    for source in sources:
+        for label, fields in zip(_METRICS, _STAT_FIELDS[platform_name]):
+            for field in fields:
+                value = normalize_count_value(source.get(field))
+                if value:
+                    values[label].add(value)
+    if not is_ld:
+        return
+    counters = node.get("interactionStatistic", [])
+    if isinstance(counters, dict):
+        counters = [counters]
+    if isinstance(counters, list):
+        for counter in counters:
+            if not isinstance(counter, dict):
+                continue
+            owners = _id_set(counter, platform_name, "", target_id, stat=True)
+            if owners and owners != {target_id}:
+                continue
+            action = counter.get("interactionType", "")
+            if isinstance(action, dict):
+                action = action.get("@type", "")
+            if not isinstance(action, str):
+                continue
+            action = action.rstrip("/").rsplit("/", 1)[-1].lower()
+            category = {"likeaction": "likes", "commentaction": "comments",
+                        "shareaction": "shares"}.get(action)
+            count = normalize_count_value(counter.get("userInteractionCount"))
+            if category and count:
+                values[category].add(count)
 
 
 def walk_json_for_signals(obj: Any, platform_name: str, target_id: str = "",
                           target_url: str = "") -> Dict[str, Any]:
-    """匹配目标作品对象后，仅从该对象直接统计字段/其子统计结构取数。
-    不从推荐列表、用户资料、评论或全页面的第一个计数推断目标。
-    """
+    """限定平台、作品标识与统计字段。不同来源冲突时仅留空对应指标。"""
     found = {"has_content": False, "title": "", "likes": "", "comments": "", "shares": "",
              "deleted_reason": "", "blocked_reason": ""}
-    if not target_id:
+    if not target_id or platform_name not in _ID_FIELDS:
         return found
-    id_fields = {
-        "抖音": ("aweme_id", "awemeId"),
-        "小红书": ("noteId", "note_id"),
-        "今日头条": ("group_id", "groupId", "item_id", "itemId", "article_id", "articleId"),
-        "微博": ("idstr", "mid", "mblogid", "mblog_id", "id"),
-        "哔哩哔哩": ("bvid", "aid"),
-        "快手": ("photoId", "photo_id"),
-    }.get(platform_name, ())
-    stat_keys = {
-        "likes": ("digg_count", "diggCount", "likedCount", "liked_count", "like_count", "likeCount",
-                  "realLikeCount", "attitudes_count", "voteupCount", "voteup_count", "like"),
-        "comments": ("comment_count", "commentCount", "comments_count", "reply_count", "replyCount", "reply"),
-        "shares": ("share_count", "shareCount", "reposts_count", "repost_count", "repostCount",
-                   "forward_count", "forwardCount", "share"),
-    }
-    values = {k: set() for k in stat_keys}
-    stack = [(obj, "")]
-    excluded = {"rec", "recommend", "recommendations", "recommendlist", "recommend_list",
-                "related", "relatedlist", "related_list", "feed", "feedlist", "feed_list",
-                "comments", "commentlist", "comment_list", "replies", "user", "author", "userinfo",
-                "user_info", "profile", "retweeted_status"}
+    fingerprints = {
+        "抖音": ("desc", "video", "images", "image_list"),
+        "小红书": ("title", "desc", "imageList", "video", "interactInfo"),
+        "今日头条": ("title", "content", "articleBody", "abstract", "headline"),
+        "微博": ("text_raw", "text", "status_title", "pic_ids", "pics"),
+        "哔哩哔哩": ("title", "desc", "stat"),
+        "快手": ("caption", "video", "title", "coverUrls"),
+    }[platform_name]
+    values = {k: set() for k in _METRICS}
+    stack = [(obj, "", "")]
     visited = 0
-    # Only stat dictionaries of exact content objects are considered.
-    while stack and visited < 20000:
-        node, parent_key = stack.pop()
+    while stack:
+        node, parent, inherited_notice = stack.pop()
         visited += 1
+        if visited > 20000:
+            raise ValueError("JSON 节点过多，无法排除冲突")
         if isinstance(node, list):
-            stack.extend((x, parent_key) for x in reversed(node[:20000]) if isinstance(x, (dict, list)))
+            if parent and parent not in _GENERIC_PARENTS[platform_name] and parent not in (
+                    "itemlistdetail", "detail", "awemedetail", "mainentity", "@graph"):
+                continue
+            if len(node) > 20000:
+                raise ValueError("JSON 列表过长")
+            stack.extend((child, parent, inherited_notice) for child in reversed(node)
+                         if isinstance(child, (list, dict)))
             continue
         if not isinstance(node, dict):
             continue
-        ids = {str(node[k]) for k in id_fields if isinstance(node.get(k), (str, int)) and not isinstance(node[k], bool)}
-        # Some detail objects use a generic id only within a known detail context.
-        if parent_key in ("aweme_detail", "awemeDetail", "itemStruct", "note", "articleInfo", "videoData"):
-            if isinstance(node.get("id"), (str, int)):
-                ids.add(str(node["id"]))
-        if platform_name == "哔哩哔哩" and node.get("aid"):
-            ids.add("av" + str(node["aid"]))
-        if platform_name == "小红书":
-            ids = {v.lower() for v in ids}
-        typ = node.get("@type")
-        is_ld = typ in ("Article", "NewsArticle", "SocialMediaPosting", "VideoObject", "BlogPosting")
-        if is_ld:
-            for key in ("url", "@id", "mainEntityOfPage"):
-                val = node.get(key)
-                if isinstance(val, dict):
-                    val = val.get("@id") or val.get("url")
-                if isinstance(val, str) and detect_platform(val) == platform_name:
-                    identity = content_identity(val, platform_name)
-                    if identity:
-                        ids.add(identity)
-        fingerprints = {
-            "抖音": ("desc", "video", "images", "image_list"),
-            "小红书": ("title", "desc", "imageList", "video", "interactInfo"),
-            "今日头条": ("title", "content", "articleBody", "abstract", "headline"),
-            "微博": ("text_raw", "text", "status_title", "pic_ids", "pics"),
-            "哔哩哔哩": ("title", "desc", "stat"),
-            "快手": ("caption", "video", "title", "coverUrls"),
-        }.get(platform_name, ())
-        looks_like_post = is_ld or any(key in node for key in fingerprints)
-        if platform_name == "微博" and not is_ld:
-            looks_like_post = looks_like_post and (
-                "mblogid" in node or "mid" in node or any(k in node for k in ("attitudes_count", "comments_count", "reposts_count", "pic_ids")))
-        if target_id in ids and looks_like_post and parent_key.lower() not in (
-                "user", "author", "profile", "comment", "comments", "userinfo", "user_info", "commentlist"):
-            notice = ""
-            fields = [node.get("filter_detail"), node]
-            for field in fields:
-                if not isinstance(field, dict):
+        is_ld = node.get("@type") in _LD_TYPES
+        ids = _id_set(node, platform_name, parent, target_id, is_ld)
+        notice = inherited_notice or _notice(node)
+        detail = parent in _GENERIC_PARENTS[platform_name]
+        if ids and target_id not in ids and (detail or is_ld):
+            found["blocked_reason"] = "详情对象标识不一致"
+        if target_id in ids:
+            if platform_name == "微博" and target_url and isinstance(node.get("user"), dict):
+                path = parsed_http_url(target_url).path
+                account = re.fullmatch(r"/([0-9]+)/[A-Za-z0-9]+/?", path)
+                uid = node["user"].get("idstr") or node["user"].get("id")
+                if account and uid and str(uid) != account.group(1):
+                    found["blocked_reason"] = "微博用户与目标地址不一致"
                     continue
-                for key in ("notice", "detail_msg", "errorMsg", "error_msg"):
-                    if isinstance(field.get(key), str):
-                        notice = field[key].strip()
-                        if notice:
-                            break
-                if notice:
-                    break
+            if len(ids) != 1:
+                found["blocked_reason"] = "同一对象包含冲突的作品 ID"
+                continue
             if notice:
-                found["blocked_reason"] = notice  # ambiguous errors are manual unless explicit wall
+                found["blocked_reason"] = notice
+                continue
+            looks_like_post = is_ld or any(k in node for k in fingerprints)
+            if platform_name == "微博" and not is_ld:
+                looks_like_post = looks_like_post and (
+                    "mblogid" in node or "mblog_id" in node or "mid" in node or
+                    detail and any(k in node for k in ("attitudes_count", "comments_count", "reposts_count", "pic_ids")))
             title = next((_compact_text(node[k])[:120] for k in
                           ("title", "desc", "headline", "text_raw", "text", "status_title", "caption")
                           if isinstance(node.get(k), str) and node[k].strip()), "")
-            has_body = bool(title or any(node.get(k) for k in ("video", "imageList", "image_list",
-                               "content", "articleBody", "pic_ids", "pics", "urls")))
-            if has_body and not notice:
+            has_body = bool(title or any(isinstance(node.get(k), (str, list, dict)) and node.get(k)
+                            for k in ("video", "images", "imageList", "image_list", "content",
+                                      "articleBody", "pic_ids", "pics", "coverUrls")))
+            if title.lower().strip(" 。.!！?？:：") in _ERROR_TEXT:
+                found["blocked_reason"] = "作品标题包含错误提示"
+            elif looks_like_post and has_body:
                 found["has_content"] = True
-                if title and not found["title"]:
-                    found["title"] = title
-                stats = [node] + [node[k] for k in ("statistics", "stats", "stat", "interactInfo")
-                                  if isinstance(node.get(k), dict)]
-                for stat in stats:
-                    for category, keys in stat_keys.items():
-                        for key in keys:
-                            if key in stat:
-                                value = normalize_count_value(stat[key])
-                                if value:
-                                    values[category].add(value)
-                counters = node.get("interactionStatistic", [])
-                if isinstance(counters, dict):
-                    counters = [counters]
-                if isinstance(counters, list):
-                    for counter in counters:
-                        if not isinstance(counter, dict):
-                            continue
-                        action = counter.get("interactionType", "")
-                        if isinstance(action, dict):
-                            action = action.get("@type", "")
-                        action = str(action).rstrip("/").rsplit("/", 1)[-1].lower()
-                        category = {"likeaction": "likes", "commentaction": "comments",
-                                    "shareaction": "shares"}.get(action)
-                        count = normalize_count_value(counter.get("userInteractionCount"))
-                        if category and count:
-                            values[category].add(count)
-        for k, v in node.items():
-            if isinstance(v, (dict, list)) and k.lower() not in excluded:
-                stack.append((v, k))
+                found["title"] = found["title"] or title
+                _collect_counts(node, platform_name, target_id, values, is_ld)
+        for k, child in node.items():
+            if not isinstance(child, (dict, list)):
+                continue
+            key = re.sub(r"[_\s-]", "", k.lower())
+            if key in _SKIP_KEYS or any(marker in key for marker in _NOISE_KEYS):
+                continue
+            stack.append((child, key, notice))
     for k, vals in values.items():
         found[k] = next(iter(vals)) if len(vals) == 1 else ""
     found["_values"] = values
     return found
-
 
 
 def is_redirected_to_homepage(original_url: str, final_url: str) -> bool:
@@ -1114,20 +1588,67 @@ def is_redirected_to_homepage(original_url: str, final_url: str) -> bool:
 
 def _url_wall(url: str) -> str:
     p = parsed_http_url(url)
-    host = (p.hostname or "").lower()
-    path = p.path.lower().strip("/")
+    host = (p.hostname or "").lower().rstrip(".")
+    path = urllib.parse.unquote(p.path).lower().strip("/")
     # 匹配真实 host/path，不匹配 URL 参数中引用的字符串。
     if host in ("passport.weibo.com", "login.sina.com", "passport.toutiao.com", "wappass.baidu.com"):
         return "登录/验证域名"
-    if any(seg in ("login", "passport", "captcha", "verifycenter", "visitor") for seg in path.split("/")):
+    if re.search(r"(?:^|/)(?:login|signin|passport|captcha|verifycenter|visitor)(?:\.(?:html?|php))?(?:/|$)", path):
         return "登录/验证路径"
     return ""
+
+
+_RESTRICTIONS = ("仅作者自己可见", "已设为私密", "由于作者设置，你暂时没有这条微博的查看权限",
+                 "由于博主设置，目前内容暂不可见", "当前笔记暂时无法浏览", "该内容暂时无法查看",
+                 "该内容暂无法查看", "此内容因违规无法查看", "此内容已被投诉")
+_WALL_TERMS = STRONG_BLOCK_KEYWORDS + SOFT_LOGIN_KEYWORDS + _RESTRICTIONS + (
+    "登录", "login", "sign in", "access denied", "just a moment...", "请登录后继续",
+    "登录后查看全文", "请登录后查看", "登录后才能查看", "请完成验证", "验证码", "captcha", "请先登录后查看")
+_AMBIGUOUS = ("抱歉，页面无法访问", "内容不见了", "作品已不见", "视频去哪了呢", "暂时无法访问")
+_STRICT_DELETED = tuple(k for k in DELETED_KEYWORDS if k not in _RESTRICTIONS + _AMBIGUOUS)
+_ERROR_TEXT = {s.lower().strip(" 。.!！?？:：") for s in _WALL_TERMS + DELETED_KEYWORDS + _AMBIGUOUS}
+
+
+def _signals_on_page(page, title, visible):
+    cleaned_title = title.lower().strip(" 。.!！?？:：")
+    body = visible.lower().strip(" 。.!！?？:：") if len(visible) <= 500 else ""
+    # 单独的登录按钮/页脚不构成登录墙。短页上的错误消息即使还有返回按钮也应引起复核。
+    prompts = {cleaned_title, body}
+    wall = next((k for k in _WALL_TERMS if k.lower().strip(" 。.!！?？:：") in prompts), "")
+    deleted = next((k for k in _STRICT_DELETED if body == k.lower().strip(" 。.!！?？:：")), "")
+    sample = (title[:250] + " " + visible[:500]).lower()
+    uncertain = bool(prompts & _ERROR_TEXT)
+    if not wall and len(visible) <= 500:
+        wall = next((k for k in STRONG_BLOCK_KEYWORDS + _RESTRICTIONS + (
+            "请登录后继续", "请先登录后查看", "请登录后查看", "登录后才能查看", "请完成验证", "access denied")
+                     if k.lower() in sample), "")
+    if not uncertain and len(visible) <= 500:
+        uncertain = any(k.lower() in sample for k in _STRICT_DELETED + _AMBIGUOUS +
+                        ("登录后查看全文", "登录后查看该内容", "请先登录", "404 not found", "登录后查看 登录"))
+    if page.has_password and len(visible) < 800:
+        wall = wall or "登录表单"
+    return wall, deleted, uncertain
+
+
+def _metadata_conflict(page, platform_name, final_id, final_url):
+    if not final_id:
+        return False
+    for hint in page.identities:
+        try:
+            hint_url = urllib.parse.urljoin(final_url, hint)
+            parsed_http_url(hint_url)
+            p = detect_platform(hint_url)
+            if p != platform_name or content_identity(hint_url, p) != final_id:
+                return True
+        except ValueError:
+            return True
+    return False
 
 
 def classify_and_extract(original_url: str, http_status: Optional[int], final_url: str,
                          content_type: str, html_text: str, error_msg: Optional[str]
                          ) -> Tuple[str, str, str, str, str, str]:
-    """保守分类：有效作品必须有与目标 ID 对应的正文结构; 不确定则人工复核。"""
+    """仅对身份一致、无矛盾证据的目标作品报告互动数。"""
     def result(status, title="", note="", counts=("", "", "")):
         return status, _compact_text(title)[:120], *counts, _compact_text(note)[:1000]
 
@@ -1138,104 +1659,116 @@ def classify_and_extract(original_url: str, http_status: Optional[int], final_ur
     if error_msg or http_status is None:
         return result(STATUS_TIMEOUT, note=error_msg or "网络请求失败")
     try:
-        orig, fin = parsed_http_url(original_url), parsed_http_url(final_url)
+        original = sanitize_url_for_request(original_url)
+        final = sanitize_url_for_request(final_url)
+        orig, fin = parsed_http_url(original), parsed_http_url(final)
     except ValueError:
         return result(STATUS_MANUAL, note="URL 无效")
-    initial_platform, platform_name = detect_platform(original_url), detect_platform(final_url)
-    wall = _url_wall(final_url)
+    initial_platform, platform_name = detect_platform(original), detect_platform(final)
+    wall = _url_wall(final)
     if http_status in (401, 403, 429, 451) or wall:
         return result(STATUS_LOGIN_BLOCKED, note=f"HTTP {http_status} / {wall or '访问受限'}")
     if http_status >= 500 or http_status == 408:
         return result(STATUS_TIMEOUT, note=f"HTTP {http_status} 服务器/请求异常")
-    initial_id = content_identity(original_url, initial_platform)
-    final_id = content_identity(final_url, platform_name)
-    same_target = (not initial_id or initial_platform == platform_name and initial_id == final_id)
-    same_site = (orig.hostname == fin.hostname or initial_platform != "其他" and initial_platform == platform_name)
-    redirected_home = is_redirected_to_homepage(original_url, final_url)
-    if http_status in (404, 410):
-        same_path = (orig.hostname, orig.path) == (fin.hostname, fin.path)
-        if same_site and same_target and not redirected_home and (same_path or bool(final_id)):
-            return result(STATUS_DELETED, note=f"HTTP {http_status} 目标页面不存在（可能仍需浏览器确认）")
-        return result(STATUS_MANUAL, note=f"HTTP {http_status} 来自其他跳转目标，不能证明原作品已删除")
-    if not 200 <= http_status < 300 or http_status in (204, 205, 206):
+    if http_status not in (200, 404, 410):
         return result(STATUS_MANUAL, note=f"HTTP {http_status} 未获得完整网页")
-    if not same_target or redirected_home or (initial_platform != "其他" and platform_name != initial_platform):
-        return result(STATUS_MANUAL, note="重定向后目标作品不一致或跳转首页")
-    mime = content_type.split(";", 1)[0].strip().lower()
-    if mime and not ("html" in mime or "json" in mime or mime.startswith("text/")):
-        return result(STATUS_MANUAL, note=f"HTTP {http_status} 非网页资源：{mime}；不能确认作品")
-    try:
-        page = parse_page(html_text)
-    except (ValueError, RecursionError) as exc:
-        return result(STATUS_MANUAL, note=f"HTML 解析异常：{exc}")
-    title = _compact_text("".join(page.title_parts))
-    og_title = _compact_text(page.meta.get("og:title", ""))
-    visible = _compact_text(" ".join(page.visible))
-    generic = {x.lower() for x in GENERIC_SHELL_TITLES}
-    best_title = og_title if title.lower() in generic and og_title else title
-
-    # 明确受限提示必须像提示页，而不是正文的一小部分。
-    restriction = ("仅作者自己可见", "已设为私密", "由于作者设置，你暂时没有这条微博的查看权限",
-                   "由于博主设置，目前内容暂不可见", "当前笔记暂时无法浏览", "该内容暂时无法查看",
-                   "该内容暂无法查看", "此内容因违规无法查看", "此内容已被投诉")
-    strict_deleted = tuple(k for k in DELETED_KEYWORDS if k not in restriction and k not in
-                           ("抱歉，页面无法访问", "内容不见了", "作品已不见", "视频去哪了呢"))
-    def exact_prompt(keys):
-        for k in keys:
-            # 标题与短提示页中的独立提示行；长正文/带有其他文字的标题不作删除依据。
-            for candidate in (title, visible if len(visible) <= 180 else ""):
-                cleaned = candidate.lower().strip(" 。.!！?？:：")
-                if cleaned == k.lower().strip(" 。.!！?？:："):
-                    return k
-        return ""
-
-    wall_prompt = exact_prompt(STRONG_BLOCK_KEYWORDS + SOFT_LOGIN_KEYWORDS + restriction +
-                               ("登录", "login", "sign in", "access denied", "just a moment...", "请登录后继续"))
-    # 不能凭作品标题等于“内容已删除”就确认删除；要求短可见提示支持。
-    deleted_prompt = next((k for k in strict_deleted if visible.lower().strip(" 。.!！?？:：") ==
-                           k.lower().strip(" 。.!！?？:：")), "")
-    # 标题/短页上的多词验证码提示属于受限信号；有目标内容时保守复核。
-    if not wall_prompt and (title.lower() in generic and len(visible) <= 500 or len(visible) <= 180):
-        wall_prompt = next((k for k in STRONG_BLOCK_KEYWORDS + restriction
-                            if k.lower() in (title + " " + visible).lower()), "")
-    values = {k: set() for k in ("likes", "comments", "shares")}
-    has_content = False
-    matched_notice = ""
-    for obj in extract_embedded_json_objects(html_text, page):
-        sig = walk_json_for_signals(obj, platform_name, final_id, final_url)
-        if sig["has_content"]:
-            has_content = True
-            if best_title.lower() in generic and sig["title"]:
-                best_title = sig["title"]
-        if sig["blocked_reason"]:
-            matched_notice = sig["blocked_reason"]
-        for k, vals in sig.get("_values", {}).items():
-            values[k].update(vals)
-    if wall_prompt or deleted_prompt or matched_notice:
-        if has_content:
-            return result(STATUS_MANUAL, best_title, "目标数据与错误/验证提示冲突，需人工复核")
-        if wall_prompt:
-            return result(STATUS_LOGIN_BLOCKED, best_title, f"页面提示：{wall_prompt}")
-        if deleted_prompt:
-            return result(STATUS_DELETED, best_title, f"明确页面提示：{deleted_prompt}")
-        return result(STATUS_MANUAL, best_title, f"目标数据异常：{matched_notice}")
-    # URL 404 或错误码仅作为人工复核信号，不依赖子串做删除判定。
+    if not _supported_mime(content_type):
+        return result(STATUS_MANUAL, note=f"HTTP {http_status} 非网页资源，不能确认作品")
+    initial_id = content_identity(original, initial_platform)
+    final_id = content_identity(final, platform_name)
+    same_resource = ((orig.netloc, orig.path or "/", orig.query) == (fin.netloc, fin.path or "/", fin.query))
+    same_post = bool(initial_id and initial_platform == platform_name and initial_id == final_id)
+    if platform_name == initial_platform == "微博" and same_post:
+        users = [re.fullmatch(r"/([0-9]+)/[A-Za-z0-9]+/?", x.path) for x in (orig, fin)]
+        if all(users) and users[0].group(1) != users[1].group(1):
+            return result(STATUS_MANUAL, note="重定向改变了微博的用户标识")
+    if (initial_platform != platform_name or (initial_id and not same_post)
+            or is_redirected_to_homepage(original, final)
+            or (orig.scheme == "https" and fin.scheme == "http")
+            or (not initial_id and final_id and not _short_link(orig))
+            or (not same_resource and not same_post and not (_short_link(orig) and final_id))):
+        return result(STATUS_MANUAL, note="跳转后作品、路径或查询条件改变，无法确认原始目标")
     if fin.path.lower().rstrip("/").endswith(("/404", "/404.html")):
-        return result(STATUS_MANUAL, best_title, "疑似错误路由")
+        return result(STATUS_MANUAL, note="疑似错误路由")
+    mime = content_type.split(";", 1)[0].strip().lower()
+    json_body = html_text.lstrip().startswith(("{", "[")) or "json" in mime
+    try:
+        if json_body:
+            # JSON 文本中的 HTML 字符串不是 HTML 页面，不能把它再解析成脚本或错误提示。
+            obj = safe_load_embedded_json(html_text)
+            if not isinstance(obj, (dict, list)):
+                return result(STATUS_MANUAL, note="无法解析 JSON 响应")
+            page, objects = PageParser(), [obj]
+        else:
+            if mime == "text/plain":
+                page = PageParser()
+                page.visible.append(html_text)
+            else:
+                page = parse_page(html_text)
+            objects = extract_embedded_json_objects(html_text, page) if final_id else []
+        title = _compact_text("".join(page.title_parts))[:500]
+        og_title = _compact_text(page.meta.get("og:title", ""))[:500]
+        visible = _compact_text(" ".join(page.visible))
+        generic = {x.lower() for x in GENERIC_SHELL_TITLES}
+        best_title = og_title if title.lower() in generic and og_title else title
+        if _metadata_conflict(page, platform_name, final_id, final):
+            return result(STATUS_MANUAL, best_title, "canonical 或 og:url 与目标作品冲突")
+        wall_prompt, deleted_prompt, uncertain = _signals_on_page(page, title, visible)
+        values = {k: set() for k in _METRICS}
+        has_content = False
+        matched_notice = ""
+        for obj in objects:
+            sig = walk_json_for_signals(obj, platform_name, final_id, final)
+            if sig["has_content"]:
+                has_content = True
+                if best_title.lower() in generic and sig["title"]:
+                    best_title = sig["title"]
+            if sig["blocked_reason"]:
+                matched_notice = sig["blocked_reason"]
+            for k, vals in sig.get("_values", {}).items():
+                values[k].update(vals)
+    except (ValueError, RecursionError, AssertionError, OverflowError) as exc:
+        return result(STATUS_MANUAL, note=f"页面解析异常：{exc}")
+    if has_content and (http_status != 200 or wall_prompt or deleted_prompt or uncertain or matched_notice):
+        return result(STATUS_MANUAL, best_title, "目标数据与错误、权限或身份提示冲突")
+    if wall_prompt and deleted_prompt:
+        return result(STATUS_MANUAL, best_title, "受限提示与删除提示冲突")
+    if wall_prompt:
+        return result(STATUS_LOGIN_BLOCKED, best_title, f"页面提示：{wall_prompt}")
+    if matched_notice:
+        return result(STATUS_MANUAL, best_title, f"目标数据异常：{matched_notice}")
+    if http_status in (404, 410):
+        if not (same_resource or same_post) or _short_link(orig):
+            return result(STATUS_MANUAL, best_title, "短链或其他地址的 HTTP 错误不能证明原作品已删除")
+        if len(visible) > 1200 and not deleted_prompt:
+            return result(STATUS_MANUAL, best_title, "错误状态伴随较长正文，需要复核")
+        if (platform_name != "其他" and not final_id) or (uncertain and not deleted_prompt):
+            return result(STATUS_MANUAL, best_title, "HTTP 错误缺少一致的目标证据")
+        return result(STATUS_DELETED, best_title, f"HTTP {http_status} 目标页面不存在，仍可用浏览器确认")
+    if deleted_prompt:
+        if platform_name != "其他" and not final_id:
+            return result(STATUS_MANUAL, best_title, "提示页无法绑定作品")
+        return result(STATUS_DELETED, best_title, f"独立删除提示：{deleted_prompt}")
+    if uncertain:
+        return result(STATUS_MANUAL, best_title, "含有错误或访问提示，无法确认")
     if has_content and final_id:
-        counts = tuple(next(iter(values[k])) if len(values[k]) == 1 else "" for k in ("likes", "comments", "shares"))
+        counts = tuple(next(iter(values[k])) if len(values[k]) == 1 else "" for k in _METRICS)
         note = "目标作品数据已匹配"
         if not all(counts):
             note += "；部分或全部互动数缺失/冲突，留空"
         return result(STATUS_VALID, best_title, note, counts)
-    # 其他网站只确认具有实质静态正文的网页可访问，不推断作品互动数。
     if platform_name == "其他" and mime in ("text/html", "application/xhtml+xml", ""):
-        suspicious = any(k.lower() in (title + " " + visible[:500]).lower() for k in
-                         STRONG_BLOCK_KEYWORDS + SOFT_LOGIN_KEYWORDS + DELETED_KEYWORDS + restriction)
-        if best_title.lower() not in generic and len(visible) >= 150 and not suspicious and same_site:
+        sample = (title + " " + visible[:500]).lower()
+        suspicious = any(k.lower() in sample for k in
+                         STRONG_BLOCK_KEYWORDS + SOFT_LOGIN_KEYWORDS + DELETED_KEYWORDS +
+                         ("access denied", "sign in", "captcha", "not found"))
+        if best_title.lower() not in generic and len(visible) >= 150 and not suspicious and same_resource:
             return result(STATUS_VALID, best_title, "通用网页静态正文可访问；未验证作品身份")
     return result(STATUS_MANUAL, best_title, "缺少目标作品对应的静态数据，可能需要 JS、登录或人工复核")
 
+
+# 解析时 HTML、JSON 与文本可能同时驻留内存，限制并发解析数。
+_PARSE_SLOTS = threading.BoundedSemaphore(4)
 
 
 def check_single_url(index: int, url: str, timeout: float, retry_once: bool, ignore_ssl: bool,
@@ -1257,8 +1790,9 @@ def check_single_url(index: int, url: str, timeout: float, retry_once: bool, ign
                 return CheckResult(index=index, original_url=url)
         else:
             time.sleep(0.8)
-    status, title, likes, comments, shares, note = classify_and_extract(
-        url, http_status, final_url, ctype, html_text, err_msg)
+    with _PARSE_SLOTS:
+        status, title, likes, comments, shares, note = classify_and_extract(
+            url, http_status, final_url, ctype, html_text, err_msg)
     if attempt:
         note += "（已重试1次）"
     if ignore_ssl and status not in (STATUS_PENDING, STATUS_TIMEOUT):
@@ -1348,7 +1882,12 @@ class PasteLinksDialog(tk.Toplevel):
             self.after_cancel(self._preview_job)
             self._preview_job = None
         content = self.text.get("1.0", tk.END)
-        self._extracted = extract_urls_from_text(content)
+        try:
+            self._extracted = extract_urls_from_text(content)
+        except ValueError as exc:
+            self._extracted = []
+            self.count_var.set(str(exc))
+            return
         self.count_var.set(f"已识别去重链接：{len(self._extracted)} 条")
 
     def _submit(self, append: bool) -> None:
@@ -1365,18 +1904,33 @@ class PasteLinksDialog(tk.Toplevel):
 # =============================================================================
 
 
-def open_http_in_browser(url: str) -> None:
-    try:
-        parsed_http_url(url)
-    except ValueError:
-        return
-    threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+def open_http_in_browser(url: str, notify=None) -> None:
+    """仅响应用户的显式点击。预检后由系统浏览器独立解析地址及后续跳转。"""
+    def launch():
+        try:
+            raw = parsed_http_url(url)
+            target = sanitize_url_for_request(url)
+            p = parsed_http_url(target)
+            _public_addresses(p.hostname, p.port or (443 if p.scheme == "https" else 80))
+            if raw.fragment:
+                target += "#" + urllib.parse.quote(raw.fragment, safe="/?:@!$&'()*+,;=-._~%")
+            if sys.platform == "darwin":
+                subprocess.Popen(["/usr/bin/open", target])
+            elif sys.platform == "win32":
+                os.startfile(target)
+            elif not webbrowser.open(target):
+                raise OSError("系统未配置浏览器")
+        except Exception as exc:
+            if notify is not None:
+                notify.put(("NOTICE", _compact_text(f"无法打开链接：{exc}")[:250]))
+
+    threading.Thread(target=launch, name="OpenBrowser", daemon=True).start()
 
 
 class ResultDetailDialog(tk.Toplevel):
     """双击表格行查看完整字段详情，方便人工复核与复制"""
 
-    def __init__(self, parent: tk.Misc, res: CheckResult) -> None:
+    def __init__(self, parent: tk.Misc, res: CheckResult, notify=None) -> None:
         super().__init__(parent)
         self.title(f"链接详情 - 第 {res.index} 条")
         self.geometry("680x440")
@@ -1416,18 +1970,75 @@ class ResultDetailDialog(tk.Toplevel):
             ttk.Button(
                 btns,
                 text="浏览器打开最终链接",
-                command=lambda: open_http_in_browser(res.final_url),
+                command=lambda: open_http_in_browser(res.final_url, notify),
             ).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(
             btns,
             text="浏览器打开原始链接",
-            command=lambda: open_http_in_browser(res.original_url),
+            command=lambda: open_http_in_browser(res.original_url, notify),
         ).pack(side=tk.RIGHT)
 
 
 # =============================================================================
 # 主桌面应用界面（tkinter）
 # =============================================================================
+
+
+@dataclass(frozen=True)
+class _BatchWorker:
+    """后台线程只持有普通数据、同步对象和缓存，不持有 Tk 应用或控件。"""
+    stop_event: threading.Event
+    result_queue: queue.Queue
+    cache_mgr: CacheManager
+
+    def run(self, jobs: List[Tuple[int, str]], concurrency: int, timeout: float,
+            retry_once: bool, ignore_ssl: bool, task_id: str) -> None:
+        work_q: "queue.Queue[Tuple[int, str]]" = queue.Queue()
+        started = []
+        try:
+            # 共享只读 SSLContext，避免每个 URL 重复创建/加载证书。
+            ssl_context = build_ssl_context(ignore_ssl)
+            for job in jobs:
+                work_q.put(job)
+
+            def worker() -> None:
+                while not self.stop_event.is_set():
+                    try:
+                        idx, url = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        try:
+                            res = check_single_url(idx + 1, url, timeout, retry_once, ignore_ssl,
+                                                   self.stop_event, ssl_context)
+                        except Exception as exc:
+                            res = CheckResult(index=idx + 1, original_url=url, platform=detect_platform(url),
+                                              status=STATUS_MANUAL, note=_compact_text(f"检测异常：{type(exc).__name__}: {exc}")[:1000],
+                                              checked_at=datetime.datetime.now().isoformat(timespec="seconds"))
+                        if res.status == STATUS_PENDING:
+                            continue
+                        try:
+                            self.cache_mgr.append_result(task_id, res)
+                        except Exception as exc:
+                            self.stop_event.set()
+                            self.result_queue.put(("ERROR", f"缓存写入失败：{exc}；此条未计入完成，请修复后续测。"))
+                            return
+                        # 已完成且写入成功的在途结果，即使点击停止仍保留。
+                        self.result_queue.put(("RESULT", (idx, res)))
+                    finally:
+                        work_q.task_done()
+
+            for _ in range(min(concurrency, len(jobs))):
+                t = threading.Thread(target=worker, daemon=True)
+                t.start()
+                started.append(t)
+        except Exception as exc:
+            self.stop_event.set()
+            self.result_queue.put(("ERROR", f"检测线程启动/初始化失败：{exc}"))
+        finally:
+            for t in started:
+                t.join()
+            self.result_queue.put(("DONE", self.stop_event.is_set()))
 
 
 class SocialLinkCheckerApp:
@@ -1461,6 +2072,9 @@ class SocialLinkCheckerApp:
         self.is_running: bool = False
         self.stop_event = threading.Event()
         self._closing = False
+        self._io_busy = False
+        self._io_finish = None
+        self._has_session = False
         self._single_run = False
         self._run_error = ""
         self.result_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -1478,7 +2092,7 @@ class SocialLinkCheckerApp:
         self._check_last_session_hint()
 
         # 定时消费后台线程检测结果队列
-        self.root.after(100, self._poll_queue)
+        self._poll_token = self.root.after(100, self._poll_queue)
 
     def _setup_style(self) -> None:
         style = ttk.Style(self.root)
@@ -1755,134 +2369,165 @@ class SocialLinkCheckerApp:
         self.tree.bind("<Button-2>", self._show_context_menu)
         self.tree.bind("<Control-Button-1>", self._show_context_menu)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if sys.platform == "darwin":
+            self.root.createcommand("tk::mac::Quit", self.on_close)
 
+    def _run_io(self, work, finish, message):
+        """文件和缓存操作在后台执行。按钮、对话框及任务切换只在主线程更新。"""
+        if self._io_busy or self._closing:
+            return
+        self._io_busy = True
+        self._io_finish = finish
+        self._set_running_ui_state(self.is_running)
+        self.status_bar_var.set(message)
+        out = self.result_queue
 
-    def _check_last_session_hint(self) -> None:
-        session = self.cache_mgr.load_last_session()
-        self.btn_resume_last.configure(state=tk.NORMAL if session else tk.DISABLED)
-        if session:
-            task_id, source_name, urls = session
+        def run():
             try:
-                cached = self.cache_mgr.load_cached_results(task_id)
-                count = sum(url in cached for url in urls)
-                self.status_bar_var.set(
-                    f"检测到上次任务「{source_name}」（已检测 {count}/{len(urls)} 条），可恢复；旧版本判定不复用")
-            except OSError as exc:
-                self.status_bar_var.set(f"缓存读取失败：{exc}")
+                value = work()
+            except Exception as exc:
+                out.put(("IO", (None, _compact_text(f"{type(exc).__name__}：{exc}")[:800])))
+            else:
+                out.put(("IO", (value, "")))
 
-    # -------------------------------------------------------------------------
-    # 数据加载与断点续传
-    # -------------------------------------------------------------------------
+        try:
+            threading.Thread(target=run, name="FileIO", daemon=True).start()
+        except Exception as exc:
+            out.put(("IO", (None, f"无法启动文件线程：{exc}")))
 
+    def _check_last_session_hint(self):
+        manager = self.cache_mgr
+
+        def load():
+            session = manager.load_last_session()
+            if not session:
+                return None
+            task_id, name, urls = session
+            cached = manager.load_cached_results(task_id, urls)
+            return name, len(urls), len(cached)
+
+        def show(data):
+            self._has_session = bool(data)
+            self.btn_resume_last.configure(state=tk.NORMAL if data else tk.DISABLED)
+            if data:
+                name, total, checked = data
+                self.status_bar_var.set(f"上次任务「{name}」已检测 {checked}/{total} 条，可恢复。旧版结果不复用。")
+            else:
+                self.status_bar_var.set("就绪 | 公网直连，不使用系统代理 | 双击查看详情，右键可单条重测")
+
+        self._run_io(load, show, "正在读取上次任务…")
 
     def _load_urls(self, urls: List[str], source_name: str, check_resume: bool = True,
-                   ask_cached: bool = False, inherit: Optional[List[CheckResult]] = None) -> bool:
-        if self.is_running:
-            messagebox.showwarning("检测进行中", "请先停止当前检测任务，再导入新的链接。")
-            return False
+                   ask_cached: bool = False, inherit: Optional[List[CheckResult]] = None,
+                   on_loaded=None):
+        if self.is_running or self._io_busy or self._closing:
+            return
         deduped = list(dict.fromkeys(urls))
-        if not deduped:
-            messagebox.showwarning("无有效链接", "未提取到任何有效的 http/https 链接。")
-            return False
-        task_id = compute_task_id(deduped)
-        try:
-            clear_existing = not check_resume
-            cached_map = self.cache_mgr.load_cached_results(task_id) if check_resume else {}
-            if ask_cached and cached_map:
+        if not deduped or len(deduped) > MAX_URLS:
+            messagebox.showwarning("无法载入", "请导入 1 至 50000 个不重复的 HTTP/HTTPS 链接。")
+            return
+        manager = self.cache_mgr
+        inherited = {r.original_url: r for r in inherit or []}
+        appending = inherit is not None
+        if appending and deduped == self.urls:
+            self.status_bar_var.set("没有新增链接。")
+            return
+        name = _compact_text(source_name)[:200]
+
+        def prepare():
+            task_id = compute_task_id(deduped)
+            cached = manager.load_cached_results(task_id, deduped) if check_resume else {}
+            return task_id, cached
+
+        def choose(data):
+            task_id, cached = data
+            if cached and (ask_cached or appending):
+                question = ("合并后的列表有历史结果。是否为新增链接恢复历史结果？"
+                            "当前列表的结果和未检测状态都将保留。" if appending else
+                            "此列表有历史检测结果。是否恢复历史结果？")
                 choice = messagebox.askyesnocancel(
-                    "已有历史检测结果", "历史结果不是实时状态，互动数也可能过期。\n是否恢复历史结果？\n"
-                    "是：恢复；否：清除旧结果重新检测；取消：保留当前任务。")
+                    "历史结果可能过期", question + "\n是：恢复历史值。否：清除本次列表的旧结果。取消：保留原任务。")
                 if choice is None:
-                    return False
-                if not choice:
-                    clear_existing = True
-                    cached_map = {}
-            if inherit:
-                for r in inherit:
-                    if r.status in ALL_STATUSES:
-                        cached_map[r.original_url] = r
-            new_results = []
-            restored = 0
-            for i, u in enumerate(deduped):
-                if u in cached_map:
-                    data = cached_map[u].to_dict()
-                    data["index"] = i + 1
-                    new_results.append(CheckResult.from_dict(data))
-                    restored += 1
-                else:
-                    new_results.append(CheckResult(index=i + 1, original_url=u, platform=detect_platform(u)))
-            if inherit:
-                self.cache_mgr.replace_results(task_id, new_results)
-            self.cache_mgr.save_session_meta(task_id, source_name, deduped)
-            if clear_existing:
-                self.cache_mgr.clear_task_cache(task_id)
-        except (OSError, ValueError, UnicodeError) as exc:
-            messagebox.showerror("缓存错误", f"无法载入/保存任务：{exc}")
-            return False
+                    self.status_bar_var.set("已取消载入，原任务未更改。")
+                    return
+                reuse = choice
+            else:
+                reuse = check_resume
 
-        self.urls, self.source_name, self.task_id = deduped, source_name, task_id
-        self.url_to_idx = {u: i for i, u in enumerate(deduped)}
-        self.results = new_results
-        self.tree.delete(*self.tree.get_children())
-        self.btn_resume_last.configure(state=tk.NORMAL)
-        self._recompute_counts()
-        self.reset_filters()
-        self._update_start_button_label()
-        self.source_label_var.set(f"来源：{source_name} | 共 {len(deduped)} 条链接（恢复 {restored} 条）")
-        self.status_bar_var.set(
-            f"已载入 {len(deduped)} 条，历史结果 {restored} 条，待检测 {len(deduped)-restored} 条 | 任务ID: {task_id}")
-        return True
+            def save():
+                rows = assemble_results(deduped, cached if reuse else {}, inherited)
+                rewrite = appending or not reuse
+                manager.activate_session(task_id, name, deduped, rows if rewrite else None)
+                return task_id, rows
 
-    def on_import_file(self) -> None:
-        if self.is_running:
-            messagebox.showwarning("检测进行中", "请先停止当前任务后再导入文件。")
+            self._run_io(save, apply, "正在保存任务…")
+
+        def apply(data):
+            task_id, rows = data
+            self.urls, self.source_name, self.task_id = deduped, name, task_id
+            self.url_to_idx = {u: i for i, u in enumerate(deduped)}
+            self.results = rows
+            self.tree.delete(*self.tree.get_children())
+            self._has_session = True
+            self.btn_resume_last.configure(state=tk.NORMAL)
+            self._recompute_counts()
+            self.reset_filters()
+            self._table_dirty = False
+            self._update_start_button_label()
+            count = self.checked_count
+            self.source_label_var.set(f"来源：{name} | 共 {len(rows)} 条链接（恢复 {count} 条）")
+            self.status_bar_var.set(f"已载入 {len(rows)} 条，历史结果 {count} 条，待检测 {len(rows)-count} 条")
+            if on_loaded:
+                on_loaded()
+
+        self._run_io(prepare, choose, "正在核对任务与历史记录…")
+
+    def on_import_file(self):
+        if self.is_running or self._io_busy:
             return
         file_path = filedialog.askopenfilename(
             title="选择包含链接的 TXT 或 CSV 文件",
-            filetypes=[("文本 / CSV 文件", ("*.txt", "*.csv")), ("所有文件", "*")],
-        )
+            filetypes=[("文本 / CSV 文件", ("*.txt", "*.csv")), ("所有文件", "*")])
         if not file_path:
             return
-        try:
+
+        def load():
             content = read_text_file_auto_encoding(file_path)
-            urls = extract_urls_from_file_text(content, Path(file_path).suffix.lower() == ".csv")
-        except Exception as exc:
-            messagebox.showerror("读取失败", f"无法读取文件：\n{file_path}\n\n错误：{exc}")
+            return extract_urls_from_file_text(content, Path(file_path).suffix.lower() == ".csv")
+
+        self._run_io(load, lambda urls: self._load_urls(urls, Path(file_path).name, ask_cached=True),
+                     "正在读取并提取文件中的链接…")
+
+    def on_paste_links(self):
+        if self.is_running or self._io_busy:
             return
 
-        if not urls:
-            messagebox.showwarning("未找到链接", "文件中未提取到任何 http:// 或 https:// 链接。")
-            return
-
-        self._load_urls(urls, source_name=Path(file_path).name, check_resume=True, ask_cached=True)
-
-    def on_paste_links(self) -> None:
-        if self.is_running:
-            messagebox.showwarning("检测进行中", "请先停止当前任务后再粘贴链接。")
-            return
-
-        def _handle(new_urls: List[str], append: bool) -> None:
+        def handle(new_urls, append):
             if append and self.urls:
-                merged = list(dict.fromkeys(self.urls + new_urls))
-                self._load_urls(merged, source_name=f"{self.source_name or '手工列表'} + 粘贴", check_resume=True,
+                self._load_urls(self.urls + new_urls, f"{self.source_name or '手工列表'} + 粘贴",
                                 inherit=list(self.results))
             else:
-                self._load_urls(new_urls, source_name="粘贴导入", check_resume=True, ask_cached=True)
+                self._load_urls(new_urls, "粘贴导入", ask_cached=True)
 
-        PasteLinksDialog(self.root, on_confirm=_handle)
+        PasteLinksDialog(self.root, on_confirm=handle)
 
-    def on_resume_last_session(self) -> None:
-        if self.is_running:
+    def on_resume_last_session(self):
+        if self.is_running or self._io_busy:
             return
-        session = self.cache_mgr.load_last_session()
-        if not session:
-            messagebox.showinfo("无历史任务", "当前缓存目录中没有可恢复的历史任务。")
-            return
-        _task_id, source_name, urls = session
-        self._load_urls(urls, source_name=source_name, check_resume=True)
+
+        def resume(session):
+            if not session:
+                self._has_session = False
+                self.btn_resume_last.configure(state=tk.DISABLED)
+                self.status_bar_var.set("未找到可用的历史任务。")
+                return
+            _, name, urls = session
+            self._load_urls(urls, name)
+
+        self._run_io(self.cache_mgr.load_last_session, resume, "正在恢复上次任务…")
 
     def on_clear_current_cache(self) -> None:
-        if self.is_running:
+        if self.is_running or self._io_busy:
             messagebox.showwarning("检测进行中", "请先停止当前检测任务。")
             return
         if not self.urls or not self.task_id:
@@ -1899,22 +2544,21 @@ class SocialLinkCheckerApp:
     # 并发调度与停止控制
     # -------------------------------------------------------------------------
 
-
     def _get_check_parameters(self) -> Tuple[int, float, bool, bool]:
         try:
             concurrency = max(1, min(100, int(self.concurrency_var.get())))
-        except (ValueError, tk.TclError):
+        except (ValueError, OverflowError, tk.TclError):
             concurrency = 20
         try:
             timeout = max(3, min(60, int(self.timeout_var.get())))
-        except (ValueError, tk.TclError):
+        except (ValueError, OverflowError, tk.TclError):
             timeout = 12
         self.concurrency_var.set(concurrency)
         self.timeout_var.set(timeout)
         return concurrency, float(timeout), bool(self.retry_var.get()), bool(self.ignore_ssl_var.get())
 
     def on_start(self) -> None:
-        if self.is_running:
+        if self.is_running or self._io_busy or self._closing:
             return
         if not self.urls:
             messagebox.showinfo("提示", "请先导入 TXT/CSV 文件或粘贴链接。")
@@ -1923,18 +2567,30 @@ class SocialLinkCheckerApp:
         if not pending_indices:
             if not messagebox.askyesno("全部已检测", "是否清除历史结果并全部重新检测？"):
                 return
-            if not self._load_urls(self.urls, source_name=self.source_name, check_resume=False):
+            # 清空缓存之前先征得 SSL 选项确认，避免取消后丢掉整批记录。
+            params = self._confirmed_params()
+            if params is None:
                 return
-            pending_indices = list(range(len(self.urls)))
-        self._start_run(pending_indices, single=False)
+            self._load_urls(self.urls, self.source_name, check_resume=False,
+                            on_loaded=lambda: self._start_run(list(range(len(self.urls))), params=params))
+            return
+        self._start_run(pending_indices)
 
-    def _start_run(self, indices: List[int], single: bool = False) -> None:
-        if self.is_running or self._closing or not indices:
+    def _confirmed_params(self):
+        params = self._get_check_parameters()
+        if params[3] and not messagebox.askyesno(
+                "安全警告", "关闭 SSL 校验可能收到伪造响应，本次非网络失败只列为人工复核。继续？"):
+            return None
+        return params
+
+    def _start_run(self, indices: List[int], single: bool = False, params=None) -> None:
+        if self.is_running or self._io_busy or self._closing or not indices:
             return
-        concurrency, timeout, retry_once, ignore_ssl = self._get_check_parameters()
-        if ignore_ssl and not messagebox.askyesno(
-            "安全警告", "关闭 SSL 校验会允许伪造 HTTPS 响应；本次非网络失败均仅列为人工复核。继续？"):
+        params = params or self._confirmed_params()
+        if params is None:
             return
+        concurrency, timeout, retry_once, ignore_ssl = params
+
         self.is_running = True
         self._single_run = single
         self._run_error = ""
@@ -1947,7 +2603,7 @@ class SocialLinkCheckerApp:
         self.status_bar_var.set(f"正在检测：{len(jobs)} 条；结果实时保存。停止后等待在途请求结束。")
         try:
             threading.Thread(
-                target=self._run_batch_worker,
+                target=self._batch_worker().run,
                 args=(jobs, 1 if single else concurrency, timeout, retry_once, ignore_ssl, self.task_id),
                 daemon=True,
             ).start()
@@ -1958,52 +2614,10 @@ class SocialLinkCheckerApp:
 
     def _run_batch_worker(self, jobs: List[Tuple[int, str]], concurrency: int, timeout: float,
                           retry_once: bool, ignore_ssl: bool, task_id: str) -> None:
-        work_q: "queue.Queue[Tuple[int, str]]" = queue.Queue()
-        started = []
-        try:
-            # 共享只读 SSLContext，避免每个 URL 重复创建/加载证书。
-            ssl_context = build_ssl_context(ignore_ssl)
-            for job in jobs:
-                work_q.put(job)
+        self._batch_worker().run(jobs, concurrency, timeout, retry_once, ignore_ssl, task_id)
 
-            def worker() -> None:
-                while not self.stop_event.is_set():
-                    try:
-                        idx, url = work_q.get_nowait()
-                    except queue.Empty:
-                        return
-                    try:
-                        try:
-                            res = check_single_url(idx + 1, url, timeout, retry_once, ignore_ssl,
-                                                   self.stop_event, ssl_context)
-                        except Exception as exc:
-                            res = CheckResult(index=idx + 1, original_url=url, platform=detect_platform(url),
-                                              status=STATUS_MANUAL, note=_compact_text(f"检测异常：{type(exc).__name__}: {exc}")[:1000],
-                                              checked_at=datetime.datetime.now().isoformat(timespec="seconds"))
-                        if res.status == STATUS_PENDING:
-                            continue
-                        try:
-                            self.cache_mgr.append_result(task_id, res)
-                        except Exception as exc:
-                            self.stop_event.set()
-                            self.result_queue.put(("ERROR", f"缓存写入失败：{exc}；此条未计入完成，请修复后续测。"))
-                            return
-                        # 已完成且写入成功的在途结果，即使点击停止仍保留。
-                        self.result_queue.put(("RESULT", (idx, res)))
-                    finally:
-                        work_q.task_done()
-
-            for _ in range(min(concurrency, len(jobs))):
-                t = threading.Thread(target=worker, daemon=True)
-                t.start()
-                started.append(t)
-        except Exception as exc:
-            self.stop_event.set()
-            self.result_queue.put(("ERROR", f"检测线程启动/初始化失败：{exc}"))
-        finally:
-            for t in started:
-                t.join()
-            self.result_queue.put(("DONE", self.stop_event.is_set()))
+    def _batch_worker(self):
+        return _BatchWorker(self.stop_event, self.result_queue, self.cache_mgr)
 
     def on_stop(self) -> None:
         if not self.is_running:
@@ -2013,7 +2627,10 @@ class SocialLinkCheckerApp:
         self.status_bar_var.set("正在停止，等待当前进行中的请求结束（已完成进度已自动保存，可随时继续）...")
 
     def _set_running_ui_state(self, running: bool) -> None:
-        state_idle = tk.DISABLED if running else tk.NORMAL
+        state_idle = tk.DISABLED if running or self._io_busy else tk.NORMAL
+        state_export = tk.DISABLED if self._io_busy else tk.NORMAL
+        self.btn_export_txt.configure(state=state_export)
+        self.btn_export_csv.configure(state=state_export)
         self.btn_import.configure(state=state_idle)
         self.btn_resume_last.configure(state=state_idle)
         self.btn_paste.configure(state=state_idle)
@@ -2023,9 +2640,9 @@ class SocialLinkCheckerApp:
         self.spin_timeout.configure(state=state_idle)
         self.chk_retry.configure(state=state_idle)
         self.chk_ssl.configure(state=state_idle)
-        self.btn_stop.configure(state=tk.NORMAL if running else tk.DISABLED)
+        self.btn_stop.configure(state=tk.NORMAL if running and not self.stop_event.is_set() else tk.DISABLED)
         if not running:
-            self.btn_resume_last.configure(state=tk.NORMAL if self.cache_mgr.load_last_session() else tk.DISABLED)
+            self.btn_resume_last.configure(state=state_idle if self._has_session else tk.DISABLED)
             self._update_start_button_label()
 
     def _update_start_button_label(self) -> None:
@@ -2043,6 +2660,19 @@ class SocialLinkCheckerApp:
     # -------------------------------------------------------------------------
 
     def _poll_queue(self) -> None:
+        self._poll_token = None
+        try:
+            self._drain_queue()
+        finally:
+            # 单个渲染或文件回调异常不应让后续的 DONE 或关闭信号永久无人消费。
+            try:
+                if self.root.winfo_exists():
+                    delay = 15 if not self.result_queue.empty() else 100
+                    self._poll_token = self.root.after(delay, self._poll_queue)
+            except tk.TclError:
+                pass
+
+    def _drain_queue(self) -> None:
         processed = 0
         finished_signal: Optional[bool] = None
 
@@ -2052,7 +2682,22 @@ class SocialLinkCheckerApp:
             except queue.Empty:
                 break
 
-            if kind == "RESULT":
+            if kind == "IO":
+                data, failure = payload
+                finish, self._io_finish = self._io_finish, None
+                self._io_busy = False
+                self._set_running_ui_state(self.is_running)
+                if not self._closing:
+                    if failure:
+                        self.status_bar_var.set(failure)
+                        messagebox.showerror("文件或缓存操作失败", failure)
+                    else:
+                        finish(data)
+                processed += 1
+            elif kind == "NOTICE":
+                self.status_bar_var.set(str(payload))
+                processed += 1
+            elif kind == "RESULT":
                 idx, res = payload
                 if 0 <= idx < len(self.results):
                     old = self.results[idx]
@@ -2078,6 +2723,8 @@ class SocialLinkCheckerApp:
 
             elif kind == "DONE":
                 finished_signal = bool(payload)
+                self.is_running = False
+                self._set_running_ui_state(False)
                 break
 
         if processed > 0:
@@ -2090,8 +2737,6 @@ class SocialLinkCheckerApp:
             self._last_table_refresh = now
 
         if finished_signal is not None:
-            self.is_running = False
-            self._set_running_ui_state(False)
             self._update_progress_and_badges()
             if self._run_error:
                 self.status_bar_var.set(f"{self._run_error} 当前完成 {self.checked_count}/{len(self.urls)} 条")
@@ -2106,11 +2751,10 @@ class SocialLinkCheckerApp:
                     f"全部检测完成！共 {len(self.urls)} 条 | 有效 {self.counts[STATUS_VALID]} | 已删除 {self.counts[STATUS_DELETED]} | 需登录/受限 {self.counts[STATUS_LOGIN_BLOCKED]} | 超时 {self.counts[STATUS_TIMEOUT]} | 需人工复核 {self.counts[STATUS_MANUAL]}"
                 )
 
-        if self._closing and not self.is_running:
+        if self._closing and not self.is_running and not self._io_busy:
             self.cache_mgr.close()
             self.root.destroy()
             return
-        self.root.after(100, self._poll_queue)
 
     def _recompute_counts(self) -> None:
         self.counts = {s: 0 for s in ALL_STATUSES}
@@ -2160,13 +2804,13 @@ class SocialLinkCheckerApp:
         self.filter_kw_var.set("")
         self.apply_filter(reset_page=True)
 
-    def apply_filter(self, reset_page: bool = False) -> None:
+    def _matching_indices(self, rows):
         st_filter = self.filter_status_var.get()
         pf_filter = self.filter_platform_var.get()
         kw = self.filter_kw_var.get().strip().lower()
 
         matched: List[int] = []
-        for i, r in enumerate(self.results):
+        for i, r in enumerate(rows):
             if st_filter != "全部" and r.status != st_filter:
                 continue
             if pf_filter != "全部平台" and r.platform != pf_filter:
@@ -2177,6 +2821,10 @@ class SocialLinkCheckerApp:
                     continue
             matched.append(i)
 
+        return matched
+
+    def apply_filter(self, reset_page: bool = False) -> None:
+        matched = self._matching_indices(self.results)
         self.filtered_indices = matched
         total_pages = max(1, (len(matched) + self.page_size - 1) // self.page_size)
         if reset_page:
@@ -2274,7 +2922,7 @@ class SocialLinkCheckerApp:
     def _ctx_view_detail(self) -> None:
         item = self._get_selected_result()
         if item:
-            ResultDetailDialog(self.root, item[1])
+            ResultDetailDialog(self.root, item[1], self.result_queue)
 
     def _ctx_open_url(self, final: bool = False) -> None:
         item = self._get_selected_result()
@@ -2283,7 +2931,7 @@ class SocialLinkCheckerApp:
         res = item[1]
         url = (res.final_url if final and res.final_url else res.original_url)
         if url:
-            open_http_in_browser(url)
+            open_http_in_browser(url, self.result_queue)
 
     def _ctx_copy_url(self, final: bool = False) -> None:
         item = self._get_selected_result()
@@ -2295,9 +2943,8 @@ class SocialLinkCheckerApp:
         self.root.clipboard_append(url)
         self.status_bar_var.set(f"已复制到剪贴板：{url}")
 
-
     def _ctx_recheck_single(self) -> None:
-        if self.is_running:
+        if self.is_running or self._io_busy:
             messagebox.showinfo("提示", "检测正在运行，请停止后再单独重测。")
             return
         item = self._get_selected_result()
@@ -2310,115 +2957,84 @@ class SocialLinkCheckerApp:
 
     @staticmethod
     def _csv_safe(value: Any) -> Any:
-        # Excel 公式注入防护；csv.writer 的引号本身不能阻止公式执行。
-        if isinstance(value, str) and (value.startswith(("\t", "\r", "\n"))
-                or value.lstrip().startswith(("=", "+", "-", "@"))):
-            return "'" + value
-        if isinstance(value, str) and re.fullmatch(r"[0-9]{16,}", value):
+        """对原值做前缀保护。仅检测时执行 Unicode 兼容归一化。"""
+        if not isinstance(value, str):
+            return value
+        probe = unicodedata.normalize("NFKC", value)
+        for c in probe:
+            if c in "\t\r\n=+-@":
+                return "'" + value
+            if not c.isspace() and unicodedata.category(c) not in ("Cf", "Cc", "Mn"):
+                break
+        if re.fullmatch(r"[0-9]{16,}", value):
             return "'" + value
         return value
 
-    def on_export_csv(self) -> None:
-        if not self.results:
-            messagebox.showinfo("无数据", "当前没有可导出的记录。")
-            return
+    @staticmethod
+    def _write_csv(path, rows):
+        with io.StringIO(newline="") as stream:
+            writer = csv.writer(stream, quoting=csv.QUOTE_ALL)
+            writer.writerow(("序号", "原始链接", "平台", "检测状态", "HTTP状态码", "页面标题", "点赞数",
+                             "评论数", "转发数", "耗时(秒)", "最终链接", "备注", "检测时间"))
+            for r in rows:
+                cells = (r.index, r.original_url, r.platform, r.status, r.http_status, r.title,
+                         r.likes, r.comments, r.shares,
+                         f"{r.elapsed:.2f}" if r.status != STATUS_PENDING else "",
+                         r.final_url, r.note, r.checked_at)
+                writer.writerow([SocialLinkCheckerApp._csv_safe(v) for v in cells])
+            atomic_write_text(Path(path), stream.getvalue(), encoding="utf-8-sig")
 
-        # 若当前启用了筛选条件，询问导出“当前筛选结果”还是“全部结果”
+    def _export_file(self, path, save, count):
+        def finish(_):
+            self.status_bar_var.set(f"已导出 {count} 条至 {path}")
+            messagebox.showinfo("导出成功", f"已导出 {count} 条至：\n{path}")
+        self._run_io(save, finish, "正在写入导出文件…")
+
+    def on_export_csv(self):
+        if not self.results or self._io_busy:
+            return
+        # 结果对象只做整行替换。对同一快照重新匹配，避免节流期索引错位。
         export_list = list(self.results)
-        snapshot_indices = list(self.filtered_indices)
-        is_filtered = len(snapshot_indices) != len(export_list)
-        if is_filtered:
+        matched = self._matching_indices(export_list)
+        if len(matched) != len(export_list):
             choice = messagebox.askyesnocancel(
-                "选择导出范围",
-                f"当前已应用筛选（匹配 {len(self.filtered_indices)} 条，总计 {len(self.results)} 条）。\n\n"
-                "• 点击【是】：仅导出当前筛选结果\n"
-                "• 点击【否】：导出全部记录\n"
-                "• 点击【取消】：放弃导出",
-            )
+                "选择导出范围", f"当前匹配 {len(matched)} 条，总计 {len(export_list)} 条。\n"
+                "是：仅导出筛选结果。否：导出全部。取消：放弃导出。")
             if choice is None:
                 return
-            if choice is True:
-                export_list = [export_list[i] for i in snapshot_indices]
-
+            if choice:
+                export_list = [export_list[i] for i in matched]
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         save_path = filedialog.asksaveasfilename(
-            title="导出检测结果为 CSV（UTF-8 BOM）",
-            defaultextension=".csv",
+            title="导出检测结果为 CSV（UTF-8 BOM）", defaultextension=".csv",
             initialfile=f"社媒链接检测结果_{ts}.csv",
-            filetypes=[("CSV 文件 (UTF-8 BOM)", "*.csv"), ("所有文件", "*.*")],
-        )
-        if not save_path:
+            filetypes=[("CSV 文件 (UTF-8 BOM)", "*.csv"), ("所有文件", "*.*")])
+        if save_path:
+            self._export_file(save_path, lambda: SocialLinkCheckerApp._write_csv(save_path, export_list), len(export_list))
+
+    def on_export_valid_txt(self):
+        if self._io_busy:
             return
-
-        headers = [
-            "序号",
-            "原始链接",
-            "平台",
-            "检测状态",
-            "HTTP状态码",
-            "页面标题",
-            "点赞数",
-            "评论数",
-            "转发数",
-            "耗时(秒)",
-            "最终链接",
-            "备注",
-            "检测时间",
-        ]
-        try:
-            # 使用 utf-8-sig 写入 BOM，确保 Windows Excel 与 macOS Numbers 正常显示中文
-            with io.StringIO(newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(headers)
-                for r in export_list:
-                    writer.writerow(
-                        [self._csv_safe(v) for v in [
-                            r.index,
-                            r.original_url,
-                            r.platform,
-                            r.status,
-                            r.http_status,
-                            r.title,
-                            r.likes,
-                            r.comments,
-                            r.shares,
-                            f"{r.elapsed:.2f}" if r.status != STATUS_PENDING else "",
-                            r.final_url,
-                            r.note,
-                            r.checked_at,
-                        ]]
-                    )
-                atomic_write_text(Path(save_path), f.getvalue(), encoding="utf-8-sig")
-            messagebox.showinfo("导出成功", f"已成功导出 {len(export_list)} 条记录至：\n{save_path}")
-        except Exception as exc:
-            messagebox.showerror("导出失败", f"写入 CSV 文件失败：\n{exc}")
-
-    def on_export_valid_txt(self) -> None:
         valid_urls = [r.original_url for r in self.results if r.status == STATUS_VALID]
         if not valid_urls:
             messagebox.showinfo("无有效链接", "当前尚未检测到状态为“有效”的链接。")
             return
-
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         save_path = filedialog.asksaveasfilename(
-            title="导出有效链接 TXT",
-            defaultextension=".txt",
-            initialfile=f"有效链接_{ts}.txt",
-            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")],
-        )
-        if not save_path:
-            return
-
-        try:
-            atomic_write_text(Path(save_path), "\n".join(valid_urls) + "\n")
-            messagebox.showinfo("导出成功", f"已成功导出 {len(valid_urls)} 条有效链接至：\n{save_path}")
-        except Exception as exc:
-            messagebox.showerror("导出失败", f"写入 TXT 文件失败：\n{exc}")
-
+            title="导出有效链接 TXT", defaultextension=".txt", initialfile=f"有效链接_{ts}.txt",
+            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")])
+        if save_path:
+            self._export_file(save_path, lambda: atomic_write_text(Path(save_path), "\n".join(valid_urls) + "\n"),
+                              len(valid_urls))
 
     def on_close(self) -> None:
+        if self._io_busy and not self._closing:
+            self._closing = True
+            self.on_stop()
+            self.status_bar_var.set("等待文件操作完成后退出…")
+            return
         if self._closing:
-            if messagebox.askyesno("强制退出", "仍在等待网络请求。强制退出可能丢失未完成的记录；是否退出？"):
+            if messagebox.askyesno("强制退出", "仍在等待请求或文件操作。强制退出可能丢失未完成的记录，是否退出？"):
                 self.root.destroy()
             return
         if self.is_running:
@@ -2428,6 +3044,9 @@ class SocialLinkCheckerApp:
             self._closing = True
             self.on_stop()
             return
+        if self._poll_token is not None:
+            self.root.after_cancel(self._poll_token)
+            self._poll_token = None
         self.cache_mgr.close()
         self.root.destroy()
 
@@ -2447,16 +3066,48 @@ def enable_windows_hidpi() -> None:
             pass
 
 
-def main() -> None:
+class AppRoot(tk.Tk):
+    def readprofile(self, baseName, className):
+        # 独立应用无需自动执行用户目录或当前路径中的 Python、Tcl 配置脚本。
+        return None
+
+    def destroy(self):
+        if sys.platform == "darwin":
+            try:
+                self.tk.deletecommand("tk::mac::Quit")
+            except tk.TclError:
+                pass
+        super().destroy()
+
+    def report_callback_exception(self, exc, val, tb):
+        try:
+            messagebox.showerror("界面操作异常", _compact_text(f"{exc.__name__}：{val}")[:600], parent=self)
+        except tk.TclError:
+            pass
+
+
+def _run_window() -> None:
     enable_windows_hidpi()
-    root = tk.Tk()
+    root = AppRoot()
     try:
-        SocialLinkCheckerApp(root)
-    except (OSError, ValueError) as exc:
+        app = SocialLinkCheckerApp(root)
+    except (OSError, ValueError, tk.TclError) as exc:
         messagebox.showerror("启动失败", f"无法初始化应用或缓存：{exc}", parent=root)
         root.destroy()
         return
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        if not app.is_running and not app._io_busy:
+            app.cache_mgr.close()
+
+
+def main() -> None:
+    # Tk 解释器只能在创建线程释放。先退出窗口所在的栈帧，再回收回调闭包。
+    try:
+        _run_window()
+    finally:
+        gc.collect()
 
 
 if __name__ == "__main__":
