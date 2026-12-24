@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.link_checker_cache.csv
+*.csv
+!sample*.csv
+.DS_Store
